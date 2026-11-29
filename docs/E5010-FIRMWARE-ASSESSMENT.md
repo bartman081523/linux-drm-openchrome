@@ -25,14 +25,13 @@ real-mode BIOS. Any e5010 equivalent has to be a different kind of change.
 
 ---
 
-## 2. The VGA bypass that already exists
+## 2. The VGA bypass — configured, but **not working**
 
-The requirement was: keep booting when the GPU dies. On this machine that is
-already satisfied — one layer up from the firmware:
+The requirement was: keep booting when the GPU dies. The kernel is configured for
+it, and that part is real:
 
 ```
 GRUB_TERMINAL="console serial"
-GRUB_SERIAL_COMMAND="serial --unit=0 --speed=115200 --word=8 --parity=no --stop=1"
 
 cmdline: console=tty0 console=ttyS0,115200n8
          earlycon=uart8250,io,0x3f8,115200n8
@@ -40,19 +39,59 @@ cmdline: console=tty0 console=ttyS0,115200n8
          nomodeset
 ```
 
-Verified on the target:
+Kernel-side acknowledgements, measured:
 
-- `printk: legacy console [ttyS0] enabled`
-- `serial-getty@ttyS0.service` — **loaded, active, running**
-- `nomodeset` is already set, so the kernel never needs the GPU to show output
+```
+earlycon: uart8250 at I/O port 0x3f8 (options '115200n8')
+printk: legacy bootconsole [uart8250] enabled
+printk: legacy console [ttyS0] enabled
+```
 
-So a dead Chrome9 costs the picture, not the machine: every kernel message and a
-login shell go out over `ttyS0`.
+**None of that means a byte arrives anywhere.** An earlier version of this
+document concluded from those three lines plus
+`serial-getty@ttyS0.service — active (running)` that "every kernel message and a
+login shell go out over ttyS0". That conclusion is **retracted**. It confused
+"the kernel opened a console" with "the port has hardware".
+
+Measured on the machine, 2026-11-29:
+
+| probe | result |
+|---|---|
+| `/proc/tty/driver/serial` | all four ports `uart:unknown` |
+| `/sys/class/tty/ttyS0/type` | `0` = `PORT_UNKNOWN` |
+| sysfs device link | `platform/serial8250/serial8250:0/serial8250:0.0` |
+| `dmesg` for `ttyS0 at I/O 0x3f8` | **absent** — no 16550A claim ever made |
+| `PNP0501` devices | `0` |
+| read `/dev/port` @ `0x3F8, 0x3FA, 0x3FD, 0x3FF` | all `0xFF` |
+| scratch test: write `0xA5` to `0x3F7`, read back | `0xFF` (a real 16550 returns `0xA5`) |
+| `printf … > /dev/ttyS0` | `Input/output error` |
+| `stty -F /dev/ttyS0` | `Input/output error` |
+| `agetty` on `ttyS0` | `could not get terminal name: -22`, then restart loop |
+
+All 32 `ttyS*` nodes hang off `platform/serial8250`. Those are the **empty
+placeholder slots** created by `CONFIG_SERIAL_8250_NR_UARTS=32` when no real UART
+is ever registered. `type=0` is the driver saying exactly that.
+
+So: `/dev/ttyS0` is a write-only sink into nothing. Kernel messages formatted for
+it go nowhere. `serial-getty@ttyS0.service` shows `active (running)` because
+agetty keeps restarting, not because a login works — the log shows this already
+at 18:48, well before the upgrade, so the upgrade neither caused nor worsened it.
+
+This machine also has **no USB-serial adapter** attached (no `/dev/ttyUSB*`, no
+`/dev/ttyACM*`, nothing in `lsusb`), and the host has no serial reader either.
+
+> [!CAUTION]
+> **There is currently no serial recovery path on e5010.** A headless boot would
+> be a silent boot. Before any firmware work this must be fixed at the hardware
+> level: a real UART on a header, or a USB-serial adapter plus an
+> `console=ttyUSB0` entry. Until a byte has been seen arriving at the far end,
+> "we can always recover over serial" is not a fact but an assumption — and this
+> document previously stated it as a fact.
 
 > [!IMPORTANT]
-> What this does **not** cover is the firmware's own POST screen. Between
-> power-on and GRUB the display comes from the Phoenix BIOS, and there is no
-> measurement showing it mirrors to serial. GRUB's `serial` terminal starts
+> What this does **not** cover even once fixed is the firmware's own POST screen.
+> Between power-on and GRUB the display comes from the Phoenix BIOS, and there is
+> no measurement showing it mirrors to serial. GRUB's `serial` terminal starts
 > after the BIOS hands over. **Nobody has verified that a failed flash would be
 > visible or recoverable**, and that is the decisive gap.
 
@@ -89,49 +128,65 @@ confirmed no package owned that file, it was moved aside to
 resolved cleanly. Note `--overwrite` would also have worked but would have
 taught pacman to tolerate exactly the class of unowned file that caused this.
 
-### 3.2 Fix: flashrom 1.2 built from source
+### 3.2 Interim workaround: flashrom 1.2 built from source
 
 `deploy/fix_flashrom.sh`. flashrom 1.2 predates the libcrypto dependency, uses a
 plain Makefile (no meson/ninja — neither is installed), and installs to
 `/usr/local/bin` so no package-owned file is touched. Built with
 `WARNERROR=no` because v1.2 trips `-Werror` on dead variables under GCC 16.
 
-Result:
+It started and reported a version, which was enough to keep working while the
+real problem was solved:
 
 ```
 $ flashrom --version
 flashrom v1.2 on Linux 6.8.0-rc6-1-drm-openchrome-gac5e7e1ca4d4-dirty (x86_64)
 ```
 
-### 3.3 But it crashes at the chip
-
-From the netconsole collector — the crash was captured over the wire, not read
-from a log after the fact:
+**It has since been retired**, because the packaged binary works again. Only
+after `/usr/bin/flashrom` was proven did the shadow get renamed:
 
 ```
-[20:51:20] flashrom[55487]: segfault at 0 ip 000055ef1a5dd1fa
-           sp 00007ffefd19ebe0 error 4 in flashrom[55ef1a5ca000+25000]
-           likely on CPU 0 (core 0, socket 0)
+renamed '/usr/local/bin/flashrom' -> '/usr/local/bin/flashrom.v1.2-unused'
 ```
 
-and before that:
+`which -a flashrom` now yields exactly one entry: `/usr/bin/flashrom`.
+
+### 3.3 What remains: strict devmem, not a broken tool
+
+The full upgrade (§7) installed `openssl 4.1.0` next to the compat package
+`openssl-3 3.5.9`, so the packaged `flashrom 1.8.0-2` finally gets the
+`libcrypto.so=4-64` it was built against. Measured after the upgrade:
 
 ```
+$ /usr/bin/flashrom --version
+flashrom v1.8.0 (git:v1.8.0) on Linux 6.8.0-rc6-1-… (x86_64)
+
+$ flashrom -p internal -V
+Found chipset "VIA VT8237A" with PCI ID 1106:3337.
 Error accessing DMI Table, 0x1000 bytes at 0x00000000afee6000
 /dev/mem mmap failed: Operation not permitted
+WARNING: No chipset found. Flash detection will most likely fail.
+No EEPROM/flash device found.
 ```
 
-So there are **two independent blockers**, and neither is a permission bit:
+That is the honest current state. The binary runs, links, and **reaches the
+southbridge**. The only thing left is:
 
-1. **`CONFIG_STRICT_DEVMEM=y` and `CONFIG_IO_STRICT_DEVMEM=y`** in this kernel
-   (read from `/proc/config.gz` — note `/boot/config-$(uname -r)` does not exist
-   here, which is why an earlier note claiming `CONFIG_DEVMEM` was unset was
-   wrong and is retracted). Strict devmem allows only known-safe ranges and
-   never the LPC firmware window. A `dd if=/dev/mem` at `0xF0000` succeeds
-   because that path goes through a different check than `mmap`, but
-   `mmap(0xf0000)` returns `EPERM`.
-2. **the segfault itself**, which happens after the failed mmap, so it is a
-   robustness bug in how the "no access" case is handled — not a chip problem.
+**`CONFIG_STRICT_DEVMEM=y` and `CONFIG_IO_STRICT_DEVMEM=y`** in this kernel
+(read from `/proc/config.gz` — note `/boot/config-$(uname -r)` does not exist
+here, which is why an earlier note claiming `CONFIG_DEVMEM` was unset was
+wrong and is retracted). Strict devmem allows only known-safe ranges and
+never the LPC firmware window. A `dd if=/dev/mem` at `0xF0000` succeeds
+because that path goes through a different check than `mmap`, but
+`mmap(0xf0000)` returns `EPERM`.
+
+A previous version of this section listed a **segfault** as a second blocker,
+observed with the self-built v1.2 binary (`flashrom[55487]: segfault at 0 …`).
+That was a robustness bug in v1.2's handling of the "no access" case. The
+packaged v1.8.0 does not crash there — it prints `No EEPROM/flash device found`
+and exits cleanly. So the segfault is **no longer a blocker**; it was a property
+of the workaround, not of the hardware.
 
 ---
 
@@ -174,16 +229,20 @@ firmware.
 ## 4. What a safe flash would require — none of it is in place
 | requirement | state |
 |---|---|
-| A working flash tool | ✗ segfaults on this chip |
+| A working flash tool | ✓ **fixed** — packaged `flashrom v1.8.0` runs and reports `Found chipset "VIA VT8237A" with PCI ID 1106:3337` |
 | Userspace access to the firmware window | ✗ blocked by strict devmem; needs `iomem=relaxed` |
 | A verified read-back of the current chip | ✗ cannot be produced yet |
 | A second BIOS chip (dual BIOS) | ✗ none; single `PM49FL004` |
-| A recovery path that works with a dead flash | ✗ no evidence the POST screen reaches serial |
+| A recovery path that works with a dead flash | ✗ **no serial UART exists at all** — `/dev/ttyS0` is a `PORT_UNKNOWN` placeholder, writes return `EIO` (§2) |
 | A verified image to write | ✓ `e5010_bios_pm49fl004.bin` exists and is hashed |
 
-Reading the list honestly: **five of six prerequisites are unmet.** Flashing now
-would be a write to a single, non-redundant firmware chip on a machine whose
-only recovery mechanism has never been demonstrated to work.
+Reading the list honestly: **four of six prerequisites are unmet**, and the one
+that was the direct blocker — a flash tool that could even start — is now fixed.
+What has *not* improved is the thing that actually decides whether a flash is
+safe: there is no working way to watch the machine while it boots.
+
+Flashing now would be a write to a single, non-redundant firmware chip on a
+machine whose only recovery mechanism does not exist yet.
 
 ---
 
@@ -242,15 +301,20 @@ kernel, 25 menu entries, `boot_success=1`.
 
 If firmware work is wanted later, this is the order that keeps it reversible:
 
-1. Handle the no-access case in flashrom so `--flash-size` returns 512 KiB
-   instead of crashing when `mmap` is refused.
-2. Prove the serial console carries the **firmware POST screen**, not just the
-   kernel. That is the only test standing between "recoverable" and "brick".
+1. **Get a real serial console.** A USB-serial adapter plus a
+   `console=ttyUSB0` entry, or a UART header on the board. Verify by seeing a
+   byte arrive at the far end — not by reading `dmesg` for "console enabled",
+   which is what produced the wrong conclusion in §2.
+2. Prove that console carries the **firmware POST screen**, not just the kernel.
+   That is the only test standing between "recoverable" and "brick".
 3. Add `iomem=relaxed` as a *separate, reversible* boot entry — a GRUB fallback
    entry, never the default — verify a read-back `flashrom -r` produces a file
    whose md5 matches `4c7bde8ebdf7ea034d1e0ef5d4f3ca1e`, and only then consider
    a write.
 4. Keep the read-back image off the machine that could lose it.
+
+The flash tool itself is no longer on this list: it works (§3, and the version
+measured after the upgrade). Steps 1–3 do not.
 
 Until steps 1–3 pass, the firmware stays as it is. Everything in this document
 is a measurement or an explicit statement of what has not been measured.

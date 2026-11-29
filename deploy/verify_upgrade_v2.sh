@@ -26,13 +26,16 @@ pacman -Qm 2>&1 | wc -l
 echo
 echo "############## 2. dependency graph integrity ##############"
 if out=$(pacman -Dk 2>&1); then
-    if [ -z "$out" ]; then
-        echo "RESULT depgraph                   OK      no unsatisfied dependency"
-        pass=$((pass + 1))
-    else
+    # This pacman prints "No database errors have been found!" on success, so
+    # an empty-output test would report FAIL on a healthy system. Test for the
+    # absence of the words that only appear when something is actually broken.
+    if printf '%s' "$out" | grep -qiE "missing|unsatisfied|cannot|error:"; then
         echo "RESULT depgraph                   FAIL"
         echo "$out" | head -20
         fail=$((fail + 1))
+    else
+        echo "RESULT depgraph                   OK      $(printf '%s' "$out" | head -1 | cut -c1-60)"
+        pass=$((pass + 1))
     fi
 else
     echo "RESULT depgraph                   FAIL"

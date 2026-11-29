@@ -58,8 +58,59 @@ Every row was verified by reading pixels back through a kernel-owned GEM mapping
 | Line, vertical | **works** | `GEC_Y_MAJOR` gives 1x191 |
 | Rotation (90/180/270) | **does not work** | `BLT_ROT` copies unrotated, `ROT` copies nothing |
 | Alpha blend | **does not work** | `GEC_ALPHA` + FIXCOLOR writes opaque |
+| Scaling / stretch | **does not exist** | `0x034` is DSTBASE, not SCALEFACTOR |
+| Overlapping copy | **smears — split it yourself** | 32/64 rows wrong, see below |
 | Max single op | **4096 x 4096** | 8192 draws nothing |
 | VRAM allocatable | **192 MiB** | 256 MiB refused |
+
+### Scaling: the header contradicts itself, and the header loses
+
+`via_regs.h` declares the same address twice:
+
+```
+#define VIA_REG_SCALEFACTOR   0x034
+#define VIA_REG_DSTBASE       0x034
+```
+
+Only one can be true. Measured: writing a scale factor to `0x034` after the
+destination base **moves the destination** instead of stretching it — the source
+stays 64x64 and lands somewhere else entirely:
+
+```
+plain copy, no scale word      red box (0,0)-(63,159) = 64x160
+scale word = 2                 red box (0,0)-(63,63)  = 64x64
+scale word = 2|2<<16           red box (0,0)-(63,63)  = 64x64
+```
+
+So `0x034` is `DSTBASE` and there is no stretch blit. This settles the question
+for `mb_soft`: its presentation path bilinearly upscales 320x200 to 900x560, and
+that upscale cannot be handed to the engine. The CPU keeps it.
+
+### Overlapping copies feed back on themselves
+
+Copying a block downward onto itself corrupts it, and the arithmetic of the
+damage names the mechanism exactly:
+
+```
+64 px wide ramp, copied 32 rows down into itself
+  no direction bits   32/64 rows wrong, first at i=32
+  DECY bottom-up      63/64 rows wrong, first at i=1
+```
+
+32 wrong rows is precisely the overlap depth. Rows 32..63 read source rows
+0..31, which are still intact, so they copy correctly. From row 64 on, the copy
+reads rows that it has already overwritten with rows 0..31 — the damage
+propagates. `DECY` (bottom-up, bit 14) makes it worse rather than better.
+
+**Rule:** never copy with an overlapping source and destination in one command.
+Split the copy into a non-overlapping sequence, or bounce through a scratch
+region. The engine does not do this for you.
+
+> [!NOTE]
+> The first version of this test used a **solid red** block and reported "no
+> smear". A solid block cannot show feedback — every pixel it might corrupt is
+> already the same colour. The gradient is what made it visible. The wrong
+> conclusion was caught by a second test written specifically to be able to fail.
 
 ### Clipping: `CLIPBR` is inclusive
 

@@ -25,6 +25,67 @@ The live pass renders at a reduced internal resolution and upscales; the window
 is the full size. `dynScale` converges in about 5 s and then holds — it does not
 oscillate (2 direction changes in 84 s of telemetry).
 
+## The machine's real clock is 1696 MHz, not 2194
+
+This is the single largest performance fact on this device, and it took three
+wrong explanations to find it.
+
+Under sustained full load (185 % CPU, 2 cores), the frequency does this:
+
+```
+    t     MHz    temp C
+   0.0    2194     90
+   0.8    1197     92   <- drops
+   2.9    2194     70   <- returns
+   5.0    1197     91   <- drops again
+   7.1    2194     70
+   9.1    1197     92
+```
+
+Measured with `/sys` sampled at 200 ms, 48 samples:
+
+| | |
+|---|---|
+| drops to 1197 MHz at | **91 °C** (3 of 3) |
+| returns to 2194 MHz at | **71 °C** (2 of 2) |
+| cycle period | **4.2 s** |
+| share of time throttled | **50 %** |
+| **effective clock** | **1696 MHz** |
+
+1197 MHz is 6 × 200 MHz = exactly `scaling_min_freq`. `cooling_device*/cur_state`
+stays 0 throughout, so this is **not** the kernel thermal framework and no
+`thermal_zone` policy controls it. `governor=performance`, written and read back,
+does not prevent it either. The trip points live below the kernel — EC/BIOS.
+
+### Three explanations I had to discard
+
+1. **"Thermal throttling."** First reading, and wrong in the way that matters:
+   the throttle samples I looked at showed the *cooling* half of the cycle
+   (71 °C at 1197 MHz), so it appeared to throttle while cool and run free at
+   89 °C. The cycle has a direction; a single sample cannot see it.
+2. **"The temperature readings are trustworthy."** They were not. The shell probe
+   used `grep -oE '\+[0-9.]+'` on `Core 0: +87.0 C (crit = +100.0 C)`, which
+   returns **two** matches — the reading and the critical limit. Half of the
+   printed temperatures were the alarm threshold.
+3. **"`schedutil` drops to the floor between frames."** Plausible: 1197 MHz is
+   the floor, and the render threads do block. Refuted by writing
+   `performance` to every core, reading it back, and watching the swing continue
+   unchanged.
+
+### Why this matters for every number above
+
+A/B comparisons taken under the same conditions are still valid — that is how
+the SIMD and normal figures were obtained, alternating arms within seconds.
+Absolute framerates are only reproducible to roughly ±40 % because the machine
+spends half its time at 54 % clock and the phase is arbitrary. Any single
+measurement on this box should be treated as one draw from that distribution,
+not as the machine's capability.
+
+The only honest summary of the hardware: **two cores at 2194 MHz peak, ~1696 MHz
+sustained.** Anything above that is a burst.
+
+
+
 ## What does NOT help (all measured, all negative)
 
 | knob | result |

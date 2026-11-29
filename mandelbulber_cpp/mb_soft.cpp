@@ -563,9 +563,56 @@ void calcNormalF(const Scene &sc, float px, float py, float pz, float tDist,
         if (iters == 7) return mapDEFast<7>(sc, x, y, z, t);
         return mapDEFast<5>(sc, x, y, z, t);
     };
-    nx = (m(px + eps, py - eps, pz - eps) - m(px - eps, py - eps, pz + eps));
-    ny = (m(px - eps, py + eps, pz - eps) - m(px + eps, py + eps, pz + eps));
-    nz = (m(px - eps, py - eps, pz + eps) - m(px - eps, py + eps, pz - eps));
+    /* FOUR SAMPLES, NOT SIX
+     * ---------------------
+     * The gradient is estimated on the four tetrahedron corners
+     *
+     *     A = (+eps, -eps, -eps)        C = (-eps, -eps, +eps)
+     *     B = (-eps, +eps, -eps)        D = (+eps, +eps, +eps)
+     *
+     *     nx = f(A) - f(C)
+     *     ny = f(B) - f(D)
+     *     nz = f(C) - f(B)
+     *
+     * The previous code wrote the same expression out and called the
+     * distance estimator six times: f(C) and f(B) each appeared twice. Since the
+     * estimator is deterministic and side-effect free, reusing the value is
+     * bit-identical - and it removes a third of the most expensive shading
+     * block. Measured on the target: without the normal computation at all the
+     * frame rate rose from 29.7 to 43.1 fps, so this block is 31% of a frame and
+     * the two redundant calls were about 10% of it.
+     *
+     * AND THESE EXACTLY FOUR POSITIONS FIT ONE SSE REGISTER
+     * -----------------------------------------------------
+     * Four independent points, four lanes, one vektorised estimator call
+     * instead of four scalar ones. That is not a coincidence to exploit
+     * cleverly - it is the reason the tetrahedron form was kept: the sampling
+     * pattern is a natural width-4 group.
+     *
+     * Only for exp 1: exp 2 and 3 evaluate a double mirror, and vectorising that
+     * would mean re-verifying the mirror's arithmetic in SSE.
+     */
+    if (sc.exp == 1 && iters == 5) {
+        alignas(16) float ax[4] = {px + eps, px - eps, px - eps, px + eps};
+        alignas(16) float ay[4] = {py - eps, py + eps, py - eps, py + eps};
+        alignas(16) float az[4] = {pz - eps, pz - eps, pz + eps, pz + eps};
+        __m128 tx = _mm_set1_ps(1e5f), ty = tx, tz = tx, tw = tx;
+        const __m128 d4 = deExp1Fast4<5>(_mm_load_ps(ax), _mm_load_ps(ay), _mm_load_ps(az),
+                                         tx, ty, tz, tw);
+        alignas(16) float f[4];
+        _mm_store_ps(f, d4);
+        nx = f[0] - f[2];
+        ny = f[1] - f[3];
+        nz = f[2] - f[1];
+    } else {
+        const float fA = m(px + eps, py - eps, pz - eps);
+        const float fB = m(px - eps, py + eps, pz - eps);
+        const float fC = m(px - eps, py - eps, pz + eps);
+        const float fD = m(px + eps, py + eps, pz + eps);
+        nx = fA - fC;
+        ny = fB - fD;
+        nz = fC - fB;
+    }
     const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
     if (len > 1e-12f) { nx /= len; ny /= len; nz /= len; }
     else { nx = 0.0f; ny = 0.0f; nz = 1.0f; }
@@ -1343,6 +1390,10 @@ int main(int argc, char **argv) {
     std::atomic<float> kickPeak{0.0f};
     std::thread audioThread;
 
+    /* Present split, declared before the lambda that writes them. */
+    double msPresentUpscale = 0.0;
+    double msPresentBlit = 0.0;
+
     // Presents the render target into the SHM image.
     //
     // The renderer deliberately works at a reduced resolution (adaptive scale)
@@ -1352,6 +1403,16 @@ int main(int argc, char **argv) {
     // 15 fps. Bilinear costs ~0.5 ms at 900x560, far below the ray march.
     auto present = [&]() {
         if (!img || tgt.w <= 0 || tgt.h <= 0 || imgW <= 0 || imgH <= 0) return;
+        /* Split the two halves of the present, because they have different fixes:
+         *   - the bilinear upscale is CPU float work and could be vectorised;
+         *   - XShmPutImage hands the finished image to the server, which on this
+         *     machine is a memcpy into the framebuffer (glamor falls back to
+         *     DRISWRAST here, so the 2D engine is not involved) and cannot be
+         *     made faster from this side.
+         * Without this split, "present costs 41 ms" is one number that cannot
+         * tell you which of the two to attack - and optimising the wrong half
+         * would show up as no change at all. */
+        const double tB0 = nowSec();
 
         /* The bands are read once per frame, not per pixel: an atomic load per
          * pixel would cost more than the tonemap it feeds. All four are loaded
@@ -1366,43 +1427,106 @@ int main(int argc, char **argv) {
         const float sx = static_cast<float>(tgt.w) / static_cast<float>(imgW);
         const float sy = static_cast<float>(tgt.h) / static_cast<float>(imgH);
 
-        for (int y = 0; y < imgH; ++y) {
-            auto *rowp = reinterpret_cast<uint32_t *>(img->data + static_cast<size_t>(y) * img->bytes_per_line);
-            // Sample position in render space, clamped to the valid range.
-            float fy = (static_cast<float>(y) + 0.5f) * sy - 0.5f;
-            if (fy < 0.0f) fy = 0.0f;
-            int y0 = static_cast<int>(fy);
-            int y1 = std::min(y0 + 1, tgt.h - 1);
-            float wy = fy - static_cast<float>(y0);
-
-            const float *r0 = &tgt.rgb[static_cast<size_t>(y0) * tgt.w * 3];
-            const float *r1 = &tgt.rgb[static_cast<size_t>(y1) * tgt.w * 3];
-
-            for (int x = 0; x < imgW; ++x) {
-                float fx = (static_cast<float>(x) + 0.5f) * sx - 0.5f;
-                if (fx < 0.0f) fx = 0.0f;
-                int x0 = static_cast<int>(fx);
-                int x1 = std::min(x0 + 1, tgt.w - 1);
-                float wx = fx - static_cast<float>(x0);
-
-                const float *a = r0 + static_cast<size_t>(x0) * 3;
-                const float *b = r0 + static_cast<size_t>(x1) * 3;
-                const float *c = r1 + static_cast<size_t>(x0) * 3;
-                const float *d = r1 + static_cast<size_t>(x1) * 3;
-
-                uint32_t px = 0xFF000000u;  // opaque alpha; the X server ignores it
-                for (int k = 0; k < 3; ++k) {
-                    float top = a[k] + (b[k] - a[k]) * wx;
-                    float bot = c[k] + (d[k] - c[k]) * wx;
-                    float v = top + (bot - top) * wy;
-                    uint8_t o = tonemapAudio(v, drive);
-                    px |= static_cast<uint32_t>(o) << (16 - k * 8);
-                }
-                rowp[x] = px;
-            }
+        /* THE X MAPPING DOES NOT DEPEND ON Y
+         * ----------------------------------
+         * The horizontal source index and weight are a function of x alone:
+         *
+         *     fx = (x + 0.5) * sx - 0.5;  x0 = int(fx);  x1 = x0+1;  wx = fx-x0
+         *
+         * The row loop used to recompute all of that for every row, i.e. imgW
+         * float multiplies, adds, truncations and clamps repeated imgH times -
+         * 504k times per frame for 900x560 - to produce the same 900 triples.
+         * Computing them once per present removes that work outright; the
+         * arrays are 900 entries, so the precomputation costs nothing against
+         * the frame it feeds.
+         *
+         * This is not micro-optimisation for its own sake: the present was
+         * measured at 77.4 ms of a ~450 ms frame, 17%, for what is a pure copy
+         * plus a table lookup. Redundant index arithmetic is where that time
+         * was actually going.
+         */
+        struct XMap { int x0, x1; float wx; };
+        std::vector<XMap> xmap(static_cast<size_t>(imgW));
+        for (int x = 0; x < imgW; ++x) {
+            float fx = (static_cast<float>(x) + 0.5f) * sx - 0.5f;
+            if (fx < 0.0f) fx = 0.0f;
+            const int i0 = static_cast<int>(fx);
+            xmap[static_cast<size_t>(x)] = {i0, std::min(i0 + 1, tgt.w - 1), fx - static_cast<float>(i0)};
         }
+
+        /* WHY THIS IS NOW PARALLEL
+         * ------------------------
+         * Telemetry separated the present into upscale and transfer:
+         *
+         *     msPresent 77.5   (of which)  upscale 77.4   XShmPutImage 0.1
+         *
+         * So the hand-off to the X server is free, and the cost is entirely the
+         * bilinear resample - which ran on ONE thread while the second core sat
+         * idle, because the render pass had already joined. That is work which
+         * splits perfectly: every output row reads only two render rows and
+         * writes only its own output row.
+         *
+         * The LUT in tonemapAudio is a function-local static built once and then
+         * read-only, so it is safe to use from several threads; the xmap above
+         * is shared read-only for the same reason.
+         *
+         * Row ranges rather than interleaved rows: consecutive rows share the
+         * source rows r0/r1 in cache, and a contiguous range keeps that.
+         */
+        const int upThreads = std::max(1, std::min(threads, imgH / 8));
+        auto upscaleRows = [&](int yBegin, int yEnd) {
+            for (int y = yBegin; y < yEnd; ++y) {
+                auto *rowp = reinterpret_cast<uint32_t *>(img->data + static_cast<size_t>(y) * img->bytes_per_line);
+                float fy = (static_cast<float>(y) + 0.5f) * sy - 0.5f;
+                if (fy < 0.0f) fy = 0.0f;
+                const int y0 = static_cast<int>(fy);
+                const int y1 = std::min(y0 + 1, tgt.h - 1);
+                const float wy = fy - static_cast<float>(y0);
+
+                const float *r0 = &tgt.rgb[static_cast<size_t>(y0) * tgt.w * 3];
+                const float *r1 = &tgt.rgb[static_cast<size_t>(y1) * tgt.w * 3];
+
+                for (int x = 0; x < imgW; ++x) {
+                    const XMap &m = xmap[static_cast<size_t>(x)];
+                    const float *a = r0 + static_cast<size_t>(m.x0) * 3;
+                    const float *b = r0 + static_cast<size_t>(m.x1) * 3;
+                    const float *c = r1 + static_cast<size_t>(m.x0) * 3;
+                    const float *d = r1 + static_cast<size_t>(m.x1) * 3;
+                    const float wx = m.wx;
+
+                    uint32_t px = 0xFF000000u;  // opaque alpha; the X server ignores it
+                    for (int k = 0; k < 3; ++k) {
+                        const float top = a[k] + (b[k] - a[k]) * wx;
+                        const float bot = c[k] + (d[k] - c[k]) * wx;
+                        const float v = top + (bot - top) * wy;
+                        const uint8_t o = tonemapAudio(v, drive);
+                        px |= static_cast<uint32_t>(o) << (16 - k * 8);
+                    }
+                    rowp[x] = px;
+                }
+            }
+        };
+
+        if (upThreads <= 1) {
+            upscaleRows(0, imgH);
+        } else {
+            std::vector<std::thread> up;
+            up.reserve(static_cast<size_t>(upThreads));
+            const int band = (imgH + upThreads - 1) / upThreads;
+            for (int i = 0; i < upThreads; ++i) {
+                const int yB = i * band;
+                const int yE = std::min(imgH, yB + band);
+                if (yB >= yE) break;
+                up.emplace_back(upscaleRows, yB, yE);
+            }
+            for (auto &t : up) t.join();
+        }
+        const double tB1 = nowSec();
+        msPresentUpscale = (tB1 - tB0) * 1000.0;
         XShmPutImage(dpy, win, DefaultGC(dpy, screen), img, 0, 0, 0, 0, imgW, imgH, False);
         XFlush(dpy);
+        const double tB2 = nowSec();
+        msPresentBlit = (tB2 - tB1) * 1000.0;
     };
 
     bool running = true;
@@ -1731,9 +1855,10 @@ int main(int argc, char **argv) {
                      * version of the check demanded 0.95 from a number that
                      * could never reach it. */
                     const float kPeak = kickPeak.exchange(0.0f, std::memory_order_relaxed);
-                    std::fprintf(af, "%.3f %.4f %.4f %.4f %.4f %.4f %d %d %.3f %.2f %.1f %.4f %.1f %.1f\n",
+                    std::fprintf(af, "%.3f %.4f %.4f %.4f %.4f %.4f %d %d %.3f %.2f %.1f %.4f %.1f %.1f %.1f %.1f\n",
                                  now, snapRms, snapKick, d.exposure, snapBass, snapHigh,
-                                 tgt.w, tgt.h, dynScale, fps, emaMs, kPeak, msRender, msPresent);
+                                 tgt.w, tgt.h, dynScale, fps, emaMs, kPeak, msRender, msPresent,
+                                 msPresentUpscale, msPresentBlit);
                     std::fclose(af);
                 }
             }

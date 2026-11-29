@@ -156,5 +156,7 @@ nicht mehr zum Laufen. Offen.
 2. **Der Rechenteil läuft vorher offline.** `via2d_guard_test` beweist die
    Grenzarithmetik ohne Gerät; erst danach darf Hardware berührt werden.
 3. **Der nächste Schritt ist NICHT 2D.** Der 2D-Block ist gemessen und
-   verstanden. Offen ist der 3D-Draw, und dafür gibt es einen billigen,
-   präzisen Test (siehe `VERTEX-PROCESSOR-FINDING.md`).
+   verstanden. Offen ist der 3D-Draw, und dort ist der Vertex-Block inzwischen
+   nachweislich korrekt (`hw/via3d_quad_verify.c`: 22/22 Wörter identisch mit
+   `via3DEmitQuad`, 7/7 PASS) — der Fehler liegt im Zustand drumherum. Details in
+   `docs/BREAKTHROUGH-3D.md`.

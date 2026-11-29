@@ -121,7 +121,9 @@ static void flt(via3d_ctx *c, float f) {
     word(c, b);
 }
 
-static int status_busy(via3d_ctx *c, uint32_t s) { return (s & 1u) != 0; }
+/* The status word carries everything; the context is not needed to interpret it.
+ * Kept as a named predicate so the call sites read as a question. */
+static int status_busy(uint32_t s) { return (s & 1u) != 0; }
 
 static void report(via3d_ctx *c, const char *where) {
     uint32_t s = rd(c, W3D + R3D_STATUS);
@@ -231,7 +233,7 @@ int main(int argc, char **argv) {
     printf("  after FIRE-point          status=0x%08x  spins=%d  -> %s\n",
            s, spins, (s & 1u) ? "STILL BUSY" : "IDLE");
     if (stage <= 6) {
-        int busy = status_busy(c, s);
+        int busy = status_busy(s);
         via3d_close(c);
         if (busy) { printf("RESULT 3D-BUSY do-not-touch\n"); return 1; }
         printf("RESULT IDLE fire-mechanism-works\n");
@@ -261,7 +263,7 @@ int main(int argc, char **argv) {
     printf("  after FIRE-triangle       status=0x%08x  spins=%d  -> %s\n",
            s, spins, (s & 1u) ? "STILL BUSY" : "IDLE");
     if (stage <= 7) {
-        int busy = status_busy(c, s);
+        int busy = status_busy(s);
         via3d_close(c);
         if (busy) { printf("RESULT 3D-BUSY do-not-touch\n"); return 1; }
         printf("RESULT IDLE triangle-works\n");

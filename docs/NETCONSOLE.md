@@ -36,6 +36,26 @@ e5010 (target)                      gb-arch (collector)
         +---- UDP, local 6665 -> 6666 ------+
 ```
 
+Where the two devices sit in the PCI tree matters, and `lspci -tv` says:
+
+```
++-00.0  CN896/VN896/P4M900 Host Bridge
++-01.0-[01]----00.0  CN896/VN896/P4M900 [Chrome 9 HC]    <- GPU, behind the NB bridge
+...
++-12.0  VT6102/VT6103 [Rhine-II]                          <- NIC, on the Southbridge
+```
+
+The NIC is an on-chip VT8237A Southbridge device (`00:12.0`); the GPU is a
+separate function behind the `00:01.0` Northbridge-to-PCI bridge. They are not
+on the same link, so a fault confined to the graphics function does not
+necessarily take the NIC's config space with it. That is the structural reason
+this channel is worth having here at all.
+
+It is **not** a guarantee. What actually killed the machine in four prior
+incidents was not the GPU alone but the CPU spinning inside a `readl()` on a bus
+transaction that never completed — at that point no `printk` runs and netconsole
+stays silent too, because there is nothing to print. See the caution at the end.
+
 ## The three mistakes that cost the most time
 
 ### 1. `local_mac` cannot be written
@@ -163,3 +183,34 @@ early-boot panic.
 | Exactly one copy per line | `grep -c` = 1 after removing the duplicate target |
 | Survives reboot unattended | unit `enabled` + `active` at `uptime 34 s`, target `enabled=1` |
 | Duplicate suppression | a second, manually created target caused every line to arrive twice; `rmmod netconsole` + unit restart fixed it |
+| **Full panic captured** | 33 lines, complete traceback (below) |
+
+### The proof: a real panic, over the wire
+
+Triggered with `echo c > /proc/sysrq-trigger`. Everything below arrived as UDP
+datagrams while the kernel was dying — no scheduler, no journal, no SSH:
+
+```
+[17:38:53] 192.168.178.85: [   84.041114] PANIC-TEST-START
+[17:38:54] 192.168.178.85: [   85.054417] sysrq: Trigger a crash
+[17:38:54] 192.168.178.85: [   85.054755] Kernel panic - not syncing: sysrq triggered crash
+[17:38:54] 192.168.178.85: [   85.055197] CPU: 1 PID: 1437 Comm: bash Tainted: G  OE  6.8.0-rc6-1-drm-openchrome-gac5e7e1ca4d4-dirty #17
+[17:38:54] 192.168.178.85: [   85.056259] Hardware name: Notebook  E5010 /E5010 , BIOS M1.12 07/24/2008
+[17:38:54] 192.168.178.85: [   85.056910] Call Trace:
+[17:38:54] 192.168.178.85: [   85.057299]  dump_stack_lvl+0x4d/0x70
+[17:38:54] 192.168.178.85: [   85.057597]  panic+0x337/0x360
+[17:38:54] 192.168.178.85: [   85.058111]  sysrq_handle_crash+0x1a/0x20
+[17:38:54] 192.168.178.85: [   85.058429]  __handle_sysrq+0xd1/0x1d0
+[17:38:54] 192.168.178.85: [   85.068069] Rebooting in 1 seconds..
+```
+
+That is 33 lines including registers, `Kernel Offset` and the reboot line. The
+channel does what it was built for.
+
+> [!IMPORTANT]
+> This proves the path works for panics that reach `printk`. It does **not**
+> prove it works for the failure actually being chased — a `readl()` on a dead
+> PCI bus that never returns. That fault stops the CPU inside the access, before
+> any `printk` runs. Against that, netconsole's value is the **last line before
+> the access**, which the stage markers in `hw/via3d_stage_test.c` now provide
+> (each stage name is written and `fsync`ed *before* the risky write).

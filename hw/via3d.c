@@ -558,8 +558,28 @@ int via3d_solid_rect(via3d_ctx *c, uint32_t vram_offset, uint32_t pitch,
 
     /* --- raster op, plane mask, solid colour --- */
     emit_h2_open(c, HC_ParaType_NotTex);
-    emit_sub(c, HC_SubA_HROP, HC_HROP_P | 0x00);          /* plane mask hi = 0 */
-    emit_sub(c, HC_SubA_HFBBMSKL, 0x00FFFFFFu);           /* plane mask lo      */
+    /* Raster operation + frame-buffer byte mask.
+     *
+     * via_3d.c:via3DEmitState() packs both into one word:
+     *
+     *   OUT_RING_SubA(HC_SubA_HROP, ((v3d->rop & 0x0F) << 8) | planeMaskHi);
+     *   OUT_RING_SubA(HC_SubA_HFBBMSKL, planeMaskLo);
+     *
+     * with planeMaskHi = planeMask >> 24 and planeMaskLo = planeMask & 0xFFFFFF.
+     * For the DDX's own solid path the full mask is 0xFFFFFFFF, so the word is
+     *
+     *   (0x0C << 8) | 0xFF  =  0x0CFF
+     *
+     * Per via_3d_reg.h the field layout is
+     *   HC_HROP_MASK     0x00000f00   raster operation  (bits 11:8)
+     *   HC_HFBBMSKH_MASK 0x000000ff   byte mask, high   (bits  7:0)
+     *
+     * An earlier version of this function emitted 0x0C00, dropping the high
+     * byte of the mask. That masks off part of every pixel, so even a correct
+     * primitive would write nothing recognisable. Fixed to match the DDX. */
+    const uint32_t planeMask = 0xFFFFFFFFu;
+    emit_sub(c, HC_SubA_HROP, HC_HROP_P | ((planeMask >> 24) & 0xFFu));
+    emit_sub(c, HC_SubA_HFBBMSKL, planeMask & 0x00FFFFFFu);
     emit_sub(c, HC_SubA_HSolidCL, colour & 0x00FFFFFFu);
     emit_sub(c, HC_SubA_HPixGC, ((colour & 0xFF000000u) >> 16) | 0xFFu);
 

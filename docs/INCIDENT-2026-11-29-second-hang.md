@@ -108,27 +108,80 @@ Das erklärt beide Ausfälle mit einer Ursache, und es erklärt, warum
 `via_bar_scan` selbst noch durchlief und erst der nachfolgende Zugriff die
 Kiste nahm: ab Schritt 3 ist jeder weitere Registerzugriff ein Würfelwurf.
 
-### Welches Feld falsch ist
+### Welches Feld falsch ist — KORRIGIERT
 
-`via3d_solid_triangle()` sendet Vertexdaten als rohe Float-Bits:
+**Erste Fassung dieses Abschnitts (falsch):** Ich schrieb, `emit_float` verliere
+die unteren 8 Bit, weil `emit_sub` auf 24 Bit maskiert.
 
-```c
-emit_sub(c, 0x00EC, ...);            /* acmd  */
-emit_sub(c, 0x00EE, HC_HPMType_Tri); /* Typ   */
-emit_float(c, x0); emit_float(c, y0); emit_float(c, 0.05f);
+**Das war falsch.** Die Kette lautet `emit_float` → `emit_word`, und `emit_word`
+schreibt das Wort unmaskiert nach `TRANSPACE`. Die Float-Bits kamen vollständig
+an. Der Trace-Test (`hw/via3d_trace_test.c`, ohne Hardware, ohne root) zeigt es
+Zeile für Zeile:
+
+```
+TRANSPACE <- 0x42200000   (float 40.0)
+TRANSPACE <- 0x41f00000   (float 30.0)
+TRANSPACE <- 0x3d4ccccd   (float 0.05)
 ```
 
-`emit_sub` maskiert den Wert auf 24 Bit (`value & 0xFFFFFF`). Das ist für
-Parameter richtig, für **Vertexkoordinaten falsch**: die unteren 8 Bit eines
-IEEE-754-Floats gehen verloren. Die Engine bekommt also keine gültigen
-Koordinaten, sondern Rauschen — und klemmt.
+Das sind exakt die IEEE-754-Bitmuster. Kein Verlust.
 
-Der DDX macht es anders: er schreibt Vertexdaten mit `OUT_RING()`, also
-**unmaskiert**, während er Parameter mit `OUT_RING_SubA()` maskiert schreibt.
+### Die tatsächliche Ursache von Hänger #2
 
-Das ist die konkrete Stelle, die vor dem nächsten Versuch korrigiert werden
-muss. Ich korrigiere sie **nicht** blind und probiere sie auf dem laufenden
-Desktop aus — genau das hat zweimal die Maschine gekostet.
+Nicht die Vertexdaten, sondern **mein `via_bar_scan`**:
+
+```
+0x41c <- 0x3c5a041c    <- geschrieben vom Beschreibbarkeitstest
+0x420 <- 0x3c5a0420    <- geschrieben vom Beschreibbarkeitstest
+```
+
+Der DDX schreibt in `viaInitPCIe()` auf genau diese beiden Adressen ein
+**festes Paar**:
+
+```c
+VIASETREG(0x41c, 0x00100000);
+VIASETREG(0x420, 0x680A0000);   /* Schritt 1 */
+VIASETREG(0x420, 0x02000000);   /* Schritt 2, schließt den Handshake ab */
+```
+
+Das ist ein Handshake an die PCIe-Bridge, kein Datenspeicher. Ein beliebiges
+Muster in dieser Folge lässt die Bridge in einem Zwischenzustand stehen, in dem
+sie Transaktionen nicht mehr beendet — und genau das haben wir gesehen:
+`0x018` (vorher beschreibbar) las danach seinen alten Wert, alle Schreibzugriffe
+wurden ignoriert, dann fiel ARP aus.
+
+Mein Test hatte diese beiden Register aufgenommen, weil der DDX sie *schreibt* —
+ohne zu prüfen, ob ein falscher Wert dort harmlos ist. Er ist es nicht.
+
+### Warum Hänger #1 passierte
+
+Dort war es `via3d_init_engine()` mit den VQ-Zeigern auf Offset 0. Zwei
+verschiedene Fehler, dieselbe Klasse: **ein Register beschrieben, ohne zu wissen,
+was ein falscher Wert darin auslöst.**
+
+### Was jetzt gilt
+
+`tools/via_bar_scan.c` probiert nur noch Register, bei denen ein falscher Wert
+keinen Zustand ändern kann (`0x018` Farb-Latch, `0x404`/`0x408` Status,
+`0x430` CR-Status). Alles, was wie ein Kommando-, Handshake- oder Queue-Port
+aussieht, ist ausgeschlossen — mit Begründung im Code.
+
+### Das Vertex-Format (separat geprüft, nicht die Absturzursache)
+
+Der Emitter sendete drei Vertices plus ein `fire`, während der DDX
+`BEGIN_H2(HC_ParaType_CmdVdata, 22)` öffnet: zwei Sub-Address-Wörter, **sechs**
+Vertices (zwei Dreiecke = ein Quad) und zwei `fire`-Wörter. Diese Abweichung
+erklärt, warum die Engine nach dem Test als BUSY stehenblieb (`0x400` Bits
+0/4/5) — sie wartet auf die fehlenden Daten. Das ist ein echter Fehler, aber
+nicht der, der die PCI-Bridge genommen hat.
+
+Korrigiert: `via3d_solid_rect()` sendet jetzt exakt die 22 Wörter, und
+`via3d_trace_test.c` prüft das offline:
+
+```
+PASS vertex block uses CmdVdata               type=0x0000 (CmdVdata), 22 words
+PASS vertex block is 22 words                 22 words, DDX shape is 22
+```
 
 ---
 

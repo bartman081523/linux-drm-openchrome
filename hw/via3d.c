@@ -97,7 +97,43 @@ struct via3d_ctx {
     int memfd;
     void *mmio;
     unsigned long submits;
+
+    /* Recording mode: when rec is non-NULL the emitter writes the exact word
+     * sequence it WOULD send into this buffer instead of touching the hardware.
+     * This exists because every attempt to validate the command format on the
+     * live device has either hung the machine or told us nothing, and a format
+     * error is exactly what a recording can catch for free. */
+    uint32_t *rec;
+    int rec_cap;
+    int rec_len;
+    int rec_overflow;
 };
+
+/* Ports and registers captured into the trace so a reviewer can see the
+ * complete transaction, not just the data words. */
+#define T_WR 0x80000000u   /* plain register write: reg in low bits, value next */
+
+static void rec_push(via3d_ctx *c, uint32_t kind, uint32_t reg, uint32_t value) {
+    if (!c->rec) return;
+    if (c->rec_len + 2 > c->rec_cap) { c->rec_overflow = 1; return; }
+    c->rec[c->rec_len++] = kind | (reg & 0x7FFFFFFFu);
+    c->rec[c->rec_len++] = value;
+}
+
+void via3d_record(via3d_ctx *c, uint32_t *buf, int capacity_words) {
+    if (!c) return;
+    c->rec = buf;
+    c->rec_cap = capacity_words;
+    c->rec_len = 0;
+    c->rec_overflow = 0;
+}
+
+int via3d_record_length(const via3d_ctx *c) { return c ? c->rec_len : 0; }
+int via3d_record_overflowed(const via3d_ctx *c) { return c ? c->rec_overflow : 1; }
+
+void via3d_record_stop(via3d_ctx *c) {
+    if (c) c->rec = NULL;
+}
 
 /* ---------------------------------------------------------------- plumbing */
 
@@ -142,10 +178,15 @@ static const char *find_display(char *buf, size_t len) {
 }
 
 static inline void wr(via3d_ctx *c, uint32_t reg, uint32_t val) {
+    rec_push(c, T_WR, reg, val);
+    if (c->rec && c->rec_cap > 0) return;   /* recording: hardware untouched */
     *(volatile uint32_t *)((uint8_t *)c->mmio + reg) = val;
 }
 
 static inline uint32_t rd(via3d_ctx *c, uint32_t reg) {
+    /* In recording mode the hardware is never read either: report idle so the
+     * emitter's wait loops fall through immediately. */
+    if (c->rec && c->rec_cap > 0) return 0;
     return *(volatile uint32_t *)((uint8_t *)c->mmio + reg);
 }
 
@@ -235,9 +276,18 @@ via3d_ctx *via3d_open(int *err) {
     return c;
 }
 
+/* Opens a context that owns NO hardware. Every call is a no-op; all emission
+ * goes to the recorder buffer. This makes the command format testable on any
+ * machine, by an unprivileged user, with zero risk to a running display. */
+via3d_ctx *via3d_open_offline(void) {
+    via3d_ctx *c = calloc(1, sizeof(*c));
+    if (c) c->memfd = -1;
+    return c;
+}
+
 void via3d_close(via3d_ctx *c) {
     if (!c) return;
-    if (c->mmio != MAP_FAILED) munmap(c->mmio, 0x10000);
+    if (c->mmio && c->mmio != MAP_FAILED) munmap(c->mmio, 0x10000);
     if (c->memfd >= 0) close(c->memfd);
     free(c);
 }
@@ -406,23 +456,19 @@ int via3d_sync(via3d_ctx *c) {    if (!c) return VIA3D_ERR_ARG;
 
 /* ------------------------------------------------------------------ draw */
 
-int via3d_solid_triangle(via3d_ctx *c, uint32_t vram_offset, uint32_t pitch,
-                         float x0, float y0, float x1, float y1,
-                         float x2, float y2, uint32_t colour) {
+int via3d_solid_rect(via3d_ctx *c, uint32_t vram_offset, uint32_t pitch,
+                     int rx, int ry, int rw, int rh, uint32_t colour) {
     if (!c) return VIA3D_ERR_ARG;
     if (pitch == 0 || (pitch & 7u) || (vram_offset & 7u)) return VIA3D_ERR_ARG;
     if ((pitch & ~HC_HDBPit_MASK) != 0) return VIA3D_ERR_ARG;
+    if (rw <= 0 || rh <= 0) return VIA3D_ERR_ARG;
 
-    /* Bounding box for the clip window, clamped to sane values. */
-    float minx = x0 < x1 ? (x0 < x2 ? x0 : x2) : (x1 < x2 ? x1 : x2);
-    float maxx = x0 > x1 ? (x0 > x2 ? x0 : x2) : (x1 > x2 ? x1 : x2);
-    float miny = y0 < y1 ? (y0 < y2 ? y0 : y2) : (y1 < y2 ? y1 : y2);
-    float maxy = y0 > y1 ? (y0 > y2 ? y0 : y2) : (y1 > y2 ? y1 : y2);
-    if (maxx <= minx || maxy <= miny) return VIA3D_ERR_ARG;
-    int cx = (int)minx, cy = (int)miny;
-    int cw = (int)(maxx - minx) + 1, ch = (int)(maxy - miny) + 1;
-    if (cx < 0) { cw += cx; cx = 0; }
-    if (cy < 0) { ch += cy; cy = 0; }
+    /* Clip window: the rectangle itself, clamped into the drawable range.
+     * The engine's clip fields are 12 bits each, so 0..4095. */
+    int cx = rx < 0 ? 0 : rx;
+    int cy = ry < 0 ? 0 : ry;
+    int cw = rw - (cx - rx);
+    int ch = rh - (cy - ry);
     if (cw <= 0 || ch <= 0) return VIA3D_ERR_ARG;
     if (cw > 4095) cw = 4095;
     if (ch > 4095) ch = 4095;
@@ -458,20 +504,41 @@ int via3d_solid_triangle(via3d_ctx *c, uint32_t vram_offset, uint32_t pitch,
     emit_sub(c, HC_SubA_HClipTB, ((uint32_t)cy << 12) | (uint32_t)(cy + ch));
     emit_sub(c, HC_SubA_HClipLR, ((uint32_t)cx << 12) | (uint32_t)(cx + cw));
 
-    /* --- vertex data: one triangle --- */
+    /* --- vertex data: two triangles forming the quad, exactly as the DDX ---
+     *
+     * via_3d.c:via3DEmitQuad() opens this block as
+     *     BEGIN_H2(HC_ParaType_CmdVdata, 22 + numTex * 6)
+     * and the 22 words are:
+     *     SubA 0xEC (acmd)         1
+     *     SubA 0xEE (2 << 16)      1
+     *     six vertices x,y,w      18
+     *     SubA 0xEE fire           2
+     *
+     * An earlier version of this function sent THREE vertices and one fire.
+     * The engine had been told a quad-shaped block and received half of it, so
+     * it waited for the rest and never returned to idle. That is the mismatch
+     * behind the BUSY state (0x400 bits 0,4,5) observed after the hung runs.
+     *
+     * Correction of a claim I made in commit 363c2b1: I attributed the hang to
+     * the float emitter losing the low 8 bits. That was wrong - emit_float()
+     * calls emit_word(), which does NOT mask. The vertex count was the defect.
+     */
     emit_h2_open(c, HC_ParaType_CmdVdata);
-    /* acmd: bits 14,13,11 as the DDX sets them for an untextured primitive */
     emit_sub(c, 0x00ECu, (1u << 14) | (1u << 13) | (1u << 11));
-    /* primitive type, carried on the second CmdVdata slot */
-    emit_sub(c, 0x00EEu, HC_HPMType_Tri);
+    emit_sub(c, 0x00EEu, 2u << 16);
 
-    /* CCW winding, w = 0.05 as the DDX uses */
-    emit_float(c, x0); emit_float(c, y0); emit_float(c, 0.05f);
-    emit_float(c, x1); emit_float(c, y1); emit_float(c, 0.05f);
-    emit_float(c, x2); emit_float(c, y2); emit_float(c, 0.05f);
+    /* Quad corners, wound as the DDX does: TL, TR, BL, BL, TR, BR */
+    const float xl = (float)cx, xr = (float)(cx + cw);
+    const float yt = (float)cy, yb = (float)(cy + ch);
+    const float wf = 0.05f;
+    emit_float(c, xl); emit_float(c, yt); emit_float(c, wf);
+    emit_float(c, xr); emit_float(c, yt); emit_float(c, wf);
+    emit_float(c, xl); emit_float(c, yb); emit_float(c, wf);
+    emit_float(c, xl); emit_float(c, yb); emit_float(c, wf);
+    emit_float(c, xr); emit_float(c, yt); emit_float(c, wf);
+    emit_float(c, xr); emit_float(c, yb); emit_float(c, wf);
 
-    /* fire */
-    uint32_t fire = HC_HPMType_Tri | HC_HPLEND_MASK | HC_HPMValidN_MASK | HC_HE3Fire_MASK;
+    const uint32_t fire = 2u << 16 | HC_HPLEND_MASK | HC_HPMValidN_MASK | HC_HE3Fire_MASK;
     emit_sub(c, 0x00EEu, fire);
     emit_sub(c, 0x00EEu, fire);
 

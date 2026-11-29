@@ -91,15 +91,27 @@ int main(void) {
         printf("  0x%03x = 0x%08x%s\n", off, v, tag);
     }
 
-    /* --- 3. writability test on registers the DDX itself writes --- */
-    printf("\n--- writability (registers the DDX programs) ---\n");
+    /* --- 3. writability test ---
+     *
+     * !! ONLY REGISTERS WITH NO SIDE EFFECTS !!
+     *
+     * An earlier version of this list included 0x41c and 0x420 because
+     * viaInitPCIe() writes them. That was a serious mistake: those two are a
+     * paired handshake the DDX drives with exactly two literals
+     * (0x680A0000 then 0x02000000), and writing an arbitrary pattern into the
+     * pair hung the machine - it was the actual cause of the second outage,
+     * not the vertex data I first blamed.
+     *
+     * Rule for this file: a register may only be probed if a wrong value in it
+     * cannot change engine state. 0x018 (2D foreground colour) and 0x404/0x408
+     * (status) satisfy that; anything that looks like a command or handshake
+     * port does not.
+     */
     struct { uint32_t off; const char *n; } cand[] = {
+        {0x018, "0x018 2D FGCOLOR   "},   /* plain colour latch, no command */
         {0x404, "0x404 3D cmd/status"},
         {0x408, "0x408 3D sw flag   "},
-        {0x41c, "0x41c (viaInitPCIe)"},
-        {0x420, "0x420 (viaInitPCIe)"},
         {0x430, "0x430 CR misc0     "},
-        {0x018, "0x018 2D FGCOLOR   "},
     };
     const int N = (int)(sizeof(cand) / sizeof(cand[0]));
     uint32_t saved[8];

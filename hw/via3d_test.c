@@ -123,28 +123,24 @@ int main(int argc, char **argv) {
     snprintf(d, sizeof(d), "%ld non-zero of %d", pre, W * H);
     check(pre == 0, "buffer starts zeroed", d);
 
-    /* Triangle well inside the buffer. */
-    const float x0 = 40.f, y0 = 30.f;
-    const float x1 = 260.f, y1 = 40.f;
-    const float x2 = 120.f, y2 = 170.f;
+    /* Rectangle well inside the buffer. */
+    const int rx = 40, ry = 30, rw = 200, rh = 120;
 
-    printf("\n--- drawing one solid triangle ---\n");
-    int rc = via3d_solid_triangle(ctx, (uint32_t)al.offset, pitch,
-                                  x0, y0, x1, y1, x2, y2, colour);
+    printf("\n--- drawing one solid rectangle ---\n");
+    int rc = via3d_solid_rect(ctx, (uint32_t)al.offset, pitch, rx, ry, rw, rh, colour);
     printf("submit rc=%d submits=%lu\n", rc, via3d_submits(ctx));
     __sync_synchronize();
 
     usleep(50000);
     __sync_synchronize();
 
-    /* Count inside the bounding box and outside it. */
-    int bx0 = 40, by0 = 30, bx1 = 261, by1 = 171;
+    /* Count inside the rectangle and outside it. */
     long inside = 0, inside_total = 0, outside = 0;
     for (int y = 0; y < H; ++y)
         for (int x = 0; x < W; ++x) {
             uint32_t v = *(uint32_t *)(buf + (size_t)y * pitch + (size_t)x * 4);
-            int inBox = (x >= bx0 && x <= bx1 && y >= by0 && y <= by1);
-            if (inBox) {
+            int inRect = (x >= rx && x < rx + rw && y >= ry && y < ry + rh);
+            if (inRect) {
                 ++inside_total;
                 if (v != 0) ++inside;
             } else if (v != 0) {
@@ -152,26 +148,25 @@ int main(int argc, char **argv) {
             }
         }
 
-    snprintf(d, sizeof(d), "%ld / %ld px written in bbox", inside, inside_total);
+    snprintf(d, sizeof(d), "%ld / %ld px written in rect", inside, inside_total);
     check(inside > 0, "engine wrote pixels", d);
 
-    snprintf(d, sizeof(d), "%ld px outside the bbox", outside);
-    check(outside == 0, "no spill outside bbox", d);
+    snprintf(d, sizeof(d), "%ld px outside the rect", outside);
+    check(outside == 0, "no spill outside rect", d);
 
-    /* A triangle covers roughly half its bounding box. Contain rather than
-     * equal: the fill rule is not documented precisely enough for an equality. */
+    /* A solid rectangle should cover essentially all of its own area. */
     double frac = inside_total ? (double)inside / (double)inside_total : 0.0;
-    snprintf(d, sizeof(d), "%.1f%% of bbox covered (triangle ~40-60%%)", frac * 100.0);
-    check(frac > 0.20 && frac < 0.85, "coverage consistent with a triangle", d);
+    snprintf(d, sizeof(d), "%.1f%% of rect covered", frac * 100.0);
+    check(frac > 0.90, "rect fully covered", d);
 
-    /* Sample a point that must be inside the triangle: the centroid. */
-    int cx = (int)((x0 + x1 + x2) / 3.0f), cy = (int)((y0 + y1 + y2) / 3.0f);
+    /* Sample the centre. */
+    int cx = rx + rw / 2, cy = ry + rh / 2;
     uint32_t cent = 0;
     if (cx >= 0 && cx < W && cy >= 0 && cy < H)
         cent = *(uint32_t *)(buf + (size_t)cy * pitch + (size_t)cx * 4);
-    printf("centroid (%d,%d) = 0x%08x  (colour 0x%08x)\n", cx, cy, cent, colour);
-    snprintf(d, sizeof(d), "0x%08x at centroid", cent);
-    check(cent != 0, "centroid painted", d);
+    printf("centre (%d,%d) = 0x%08x  (colour 0x%08x)\n", cx, cy, cent, colour);
+    snprintf(d, sizeof(d), "0x%08x at centre", cent);
+    check(cent != 0, "centre painted", d);
 
     /* Count exact colour matches too: a solid fill should use the colour
      * verbatim, not a dither pattern. */

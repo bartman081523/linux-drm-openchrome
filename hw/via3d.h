@@ -66,6 +66,11 @@ typedef struct via3d_ctx via3d_ctx;
 
 /* Opens the device and maps BAR1. Does not touch engine state. */
 via3d_ctx *via3d_open(int *err);
+
+/* Opens a context with NO hardware behind it: every write is discarded and
+ * every read reports 0. Intended for recording the command stream and
+ * validating its format on any machine, unprivileged, with no risk. */
+via3d_ctx *via3d_open_offline(void);
 void via3d_close(via3d_ctx *ctx);
 
 /* Reads the 3D command/status word at BAR1+0x000.
@@ -106,21 +111,47 @@ int via3d_init_engine(via3d_ctx *ctx);
 /* Waits for the 3D engine to report idle. */
 int via3d_sync(via3d_ctx *ctx);
 
-/* Draws one solid-colour triangle into a 32bpp VRAM buffer.
+/* Draws one solid-colour rectangle into a 32bpp VRAM buffer.
  *
  * This is the smallest complete 3D operation: destination setup, solid colour,
- * clip window, then one primitive fired at the engine. Coordinates are in
- * pixels with the origin at the buffer's top-left.
+ * clip window, then one primitive fired at the engine. It is a rectangle rather
+ * than a triangle because the DDX's own path (via_3d.c:via3DEmitQuad) emits a
+ * quad as two triangles in a single 22-word command block, and a block whose
+ * vertex count disagrees with its declared size leaves the engine waiting.
  *
+ * Coordinates are pixels with the origin at the buffer's top-left.
  * Returns VIA3D_OK when the engine accepted the stream and went idle, or an
  * error code. Note that "accepted" is not "pixels written" - callers must read
  * the buffer back to know that. */
-int via3d_solid_triangle(via3d_ctx *ctx, uint32_t vram_offset, uint32_t pitch,
-                         float x0, float y0, float x1, float y1,
-                         float x2, float y2, uint32_t colour);
+int via3d_solid_rect(via3d_ctx *ctx, uint32_t vram_offset, uint32_t pitch,
+                     int x, int y, int w, int h, uint32_t colour);
 
 /* Number of command streams successfully submitted since open. */
 unsigned long via3d_submits(const via3d_ctx *ctx);
+
+/* ---- recording mode ----------------------------------------------------
+ *
+ * Validating the command format on the live device has twice hung the machine,
+ * so the format is checked offline instead: with recording on, the emitter
+ * writes every word it WOULD send into a caller-supplied buffer and touches no
+ * hardware at all. No /dev/mem access, no risk, works without root.
+ *
+ * Drive it like this:
+ *
+ *     uint32_t trace[4096];
+ *     via3d_record(ctx, trace, 4096);
+ *     via3d_solid_rect(ctx, 0, 1280, 40, 30, 200, 120, 0x00FF8020);
+ *     int n = via3d_record_length(ctx);
+ *     via3d_record_stop(ctx);
+ *
+ * Each entry is a pair: (tag | register, value). Tag T_WR means a plain write.
+ * This lets a test compare the produced stream against the DDX's own sequence
+ * word by word, which is a real check rather than a hope.
+ */
+void via3d_record(via3d_ctx *ctx, uint32_t *buf, int capacity_words);
+int via3d_record_length(const via3d_ctx *ctx);
+int via3d_record_overflowed(const via3d_ctx *ctx);
+void via3d_record_stop(via3d_ctx *ctx);
 
 /* Raw port access for experiments. */
 void via3d_write_trans(via3d_ctx *ctx, uint32_t transet, uint32_t transpce);

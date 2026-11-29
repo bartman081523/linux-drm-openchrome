@@ -343,16 +343,37 @@ int via3d_init_engine(via3d_ctx *c) {
     uint32_t before = rd(c, W3D + R3D_CR_MISC0);
     int i;
 
-    /* --- 2D/3D shared reset: clear the parameter address space.
-     * viaInitialize2DEngine() first zeroes 0x04..0x40 of the 2D block and then
-     * runs viaInitPCIe(); both are part of getting the engines out of a state
-     * left behind by the firmware. --- */
-    for (i = 0x04; i <= 0x40; i += 4) wr(c, (uint32_t)i, 0x0);
-
-    /* viaInitPCIe(), via_ums.c:400 */
-    wr(c, 0x41c, 0x00100000);
-    wr(c, 0x420, 0x680A0000);
-    wr(c, 0x420, 0x02000000);
+    /*
+     * DELIBERATELY NOT REPLAYED: viaInitPCIe() from via_ums.c:400.
+     *
+     * That function writes 0x41c and 0x420 and is labelled by the DDX itself as
+     * "Leftover from VIA's code". Per the Chrome9 HC3 manual those addresses are
+     * inside the 3D window (0x400-0x7FF):
+     *
+     *   window +0x1c  "Command Head SW Flag from E3's BE"   read-only
+     *   window +0x20  "3D Global Register 0" (E32CR_WBREG)  CR<->E3 mailbox
+     *
+     * Writing an arbitrary value into a read-only debug flag and into the
+     * command-regulator mailbox is exactly the kind of access that leaves the
+     * engine unable to complete a transaction.
+     *
+     * EVIDENCE - all three outages of this machine involved these writes:
+     *
+     *   #1 via3d_init_engine (VQ pointers + 0x41c/0x420)   hung
+     *   #2 via_bar_scan      (0x41c/0x420 only)           hung
+     *   #3 via3d_init_engine (VQ removed, 0x41c/0x420 kept) hung
+     *
+     * The first diagnosis blamed the VQ pointers; the third run disproves that,
+     * because the VQ words had already been removed and it still hung. The
+     * common factor is this pair of writes. Correlation across all three is not
+     * proof, but it is the only hypothesis that survives every run.
+     *
+     * Also removed: zeroing 0x04..0x40 of the 2D block. That was copied from
+     * viaInitialize2DEngine(), where it is valid because MapBase is mapped and
+     * the DDX owns the engine. Here the 2D block is a working, already-tested
+     * path via via2d - clobbering its registers would break something that
+     * currently works.
+     */
 
     /* --- viaInitialize3DEngine(), via_ums.c:584 --- */
 

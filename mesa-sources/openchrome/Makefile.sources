@@ -1,0 +1,4 @@
+C_SOURCES := \
+	openchrome_screen.c \
+	openchrome_resource.c \
+	openchrome_context.c

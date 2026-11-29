@@ -1,0 +1,37 @@
+ccflags-y := -I$(src)
+ccflags-y += -I$(src)/include
+ccflags-y += -include $(src)/drmP_compat.h
+
+via-y := \
+	via_drv.o \
+	via_pcie.o \
+	via_mm.o \
+	via_init.o \
+	via_regset.o \
+	via_irq.o \
+	via_verifier.o \
+	via_dmablit.o \
+	via_pll.o \
+	via_vgahw.o \
+	via_pm.o \
+	via_encoder.o \
+	via_crtc.o \
+	via_crtc_hw.o \
+	via_cursor.o \
+	via_tmds.o \
+	via_hdmi.o \
+	via_lvds.o \
+	via_dac.o \
+	via_vt1632.o \
+	via_sii164.o \
+	via_tx.o \
+	via_ioctl.o \
+	via_connector.o \
+	via_connector_i2c.o \
+	via_i2c.o \
+	via_ttm.o \
+	via_ttm_stubs.o \
+	via_object.o \
+	via_modeset.o
+
+obj-m += via.o

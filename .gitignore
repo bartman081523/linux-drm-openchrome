@@ -1,3 +1,53 @@
+# Build products and generated files
+*.o
+*.lo
+*.la
+.libs/
+.deps/
+autom4te.cache/
+config.log
+config.status
+aclocal.m4
+libtool
+stamp-h1
+
+# Renderer binaries
+mandelbulber_cpp/mb_soft
+mandelbulber_cpp/mb_exp1
+mandelbulber_cpp/*.ppm
+mandelbulber_cpp/*.png
+mandelbulber_cpp/*.mp4
+
+# Test programs built inside the tree
+tools/via_engine_probe
+tools/via_engine_write_test
+tools/via_engine_gem_test
+tools/via_engine_dmamem_test
+tools/via_engine_trigger_test
+tools/via_mmio_rw_diag
+tools/via_fb_control
+tools/via_gem_domain_probe
+tools/via_3d_probe
+tools/via_scanout_verify
+tools/xwin_probe
+hw/via2d_test
+hw/via2d_scanout_test
+
+# Kernel module leftovers
+*.ko
+*.ko.zst
+*.mod
+*.mod.c
+*.cmd
+.tmp_versions/
+
+# Local scratch
+scratch/
+*.log
+nohup.out
+
+# Full clones of kernel and Mesa live outside the repo
 linux-drm-openchrome
 src
 pkg
+linux69-drm-openchrome/*.pkg.tar.zst

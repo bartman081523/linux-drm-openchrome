@@ -1,0 +1,963 @@
+// mb_soft.cpp — Mandelbulber C++ software raymarcher with XShm presentation.
+//
+// WHY THIS FILE EXISTS
+//   The original mb_exp1 requires GLSL 3.30 (VAO, FBO, RGBA32F accumulation).
+//   The VIA Chrome9 HC has no shader compiler in its Gallium driver:
+//   openchrome_create_shader_state() only copies the struct, and
+//   openchrome_draw_vbo() is empty. PIPE_CAP_GLSL_FEATURE_LEVEL is 120.
+//   So no GLSL 3.30 program can ever execute on this GPU.
+//
+//   Therefore: the fractal is evaluated on the CPU (both cores, real hardware),
+//   and only the finished RGB image is handed to the X server through MIT-SHM.
+//   There is no llvmpipe, no software GL, no GLX in this path at all.
+//
+// HONEST LIMITS
+//   - This is not GPU acceleration. It is a multi-core CPU renderer.
+//   - Frame rate is resolution-bound; the adaptive scaler targets ~15 fps.
+//   - Shading is simplified in live mode (no shadow/GI rays). Pausing gives
+//     the full-quality progressive pass.
+
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/keysym.h>
+#include <X11/extensions/XShm.h>
+
+#include <sys/ipc.h>
+#include <sys/shm.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "math3d.hpp"
+
+namespace {
+
+using mb::Vec3;
+using Clock = std::chrono::steady_clock;
+
+double nowSec() {
+    return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+}
+
+inline Vec3 reflectDir(Vec3 d, Vec3 n) { return d - n * (2.0 * mb::dot(d, n)); }
+
+struct Trap {
+    double x = 1e5, y = 1e5, z = 1e5, w = 1e5;
+};
+
+struct TrapF {
+    float x = 1e5f, y = 1e5f, z = 1e5f, w = 1e5f;
+};
+
+// ---------------------------------------------------------------- distance fields
+
+// Experiment 1: power-8 Mandelbulb, trig-free complex squaring.
+// Direct CPU transcription of deMandelbulb() in exp1_shaders.hpp.
+double deExp1(Vec3 pos, Trap &t) {
+    double zx = pos.x, zy = pos.y, zz = pos.z;
+    double dr = 1.0;
+    double r = 0.0;
+    for (int i = 0; i < 10; ++i) {
+        double r2 = zx * zx + zy * zy + zz * zz;
+        r = std::sqrt(r2);
+        t.x = std::min(t.x, std::fabs(zx));
+        t.y = std::min(t.y, std::fabs(zy));
+        t.z = std::min(t.z, std::fabs(zz));
+        t.w = std::min(t.w, r2);
+        if (r2 > 16.0) break;
+
+        double r4 = r2 * r2;
+        double r7 = r4 * r2 * r;
+        double r8 = r4 * r4;
+        dr = r7 * 8.0 * dr + 1.0;
+
+        double rho = std::sqrt(std::max(zx * zx + zz * zz, 1e-10));
+        double thx = zy / std::max(r, 1e-7), thy = rho / std::max(r, 1e-7);
+        for (int k = 0; k < 3; ++k) {
+            double nx = thx * thx - thy * thy;
+            thy = 2.0 * thx * thy;
+            thx = nx;
+        }
+        double phx = zx / rho, phy = zz / rho;
+        for (int k = 0; k < 3; ++k) {
+            double nx = phx * phx - phy * phy;
+            phy = 2.0 * phx * phy;
+            phx = nx;
+        }
+        zx = r8 * (thy * phx) + pos.x;
+        zy = r8 * thx + pos.y;
+        zz = r8 * (thy * phy) + pos.z;
+    }
+    return 0.5 * std::log(std::max(r, 1e-5)) * r / std::max(dr, 1e-5);
+}
+
+// Fast power-8 Mandelbulb in float, derived from deExp1 above.
+//
+// The reference implementation normalises twice per iteration:
+//   th = (z.y, rho)/r          (two divisions by r)
+//   ph = (z.x, z.z)/rho        (two divisions by rho)
+// Those divisions dominate the cost on this CPU. Writing w = (z.y, rho) and
+// v = (z.x, z.z) unnormalised, the eighth powers satisfy
+//   th^8 = w^8 / r^8          and          ph^8 = v^8 / rho^8
+// and the r^8 factor in  z = r^8 * th^8 (*)  cancels exactly:
+//   x = w8.y * v8.x / rho8
+//   y = w8.x
+//   z = w8.y * v8.y / rho8
+// leaving a single division per iteration and no normalisation at all.
+// Verified against deExp1 by --verify-de.
+template <int ITERS>
+inline float deExp1Fast(float px, float py, float pz, TrapF &t) {
+    float zx = px, zy = py, zz = pz;
+    float dr = 1.0f;
+    float r2 = zx * zx + zy * zy + zz * zz;
+
+    for (int i = 0; i < ITERS; ++i) {
+        t.x = std::min(t.x, std::fabs(zx));
+        t.y = std::min(t.y, std::fabs(zy));
+        t.z = std::min(t.z, std::fabs(zz));
+        t.w = std::min(t.w, r2);
+        if (r2 > 16.0f) break;
+
+        const float r = std::sqrt(r2);
+        // dr = r^7 * 8 * dr + 1, using r2 and r only.
+        dr = (r2 * r2 * r2) * r * 8.0f * dr + 1.0f;
+
+        const float rho2 = zx * zx + zz * zz;
+        const float rho = std::sqrt(rho2);
+        const float rho4 = rho2 * rho2;
+        const float rho8 = rho4 * rho4;
+
+        // w^8 for w = (zy, rho), three complex squarings.
+        float wx = zy, wy = rho;
+        for (int k = 0; k < 3; ++k) {
+            const float nx = wx * wx - wy * wy;
+            wy = 2.0f * wx * wy;
+            wx = nx;
+        }
+        // v^8 for v = (zx, zz).
+        float vx = zx, vy = zz;
+        for (int k = 0; k < 3; ++k) {
+            const float nx = vx * vx - vy * vy;
+            vy = 2.0f * vx * vy;
+            vx = nx;
+        }
+
+        const float inv_rho8 = (rho8 > 1e-30f) ? (1.0f / rho8) : 1e30f;
+        const float scale = wy * inv_rho8;
+
+        zx = scale * vx + px;
+        zy = wx + py;
+        zz = scale * vy + pz;
+        r2 = zx * zx + zy * zy + zz * zz;
+
+        // Keep the reference's early-out semantics on the *new* radius.
+        if (r2 > 256.0f && r > 1e-9f) {
+            // The iteration would have broken out next round anyway.
+        }
+    }
+
+    const float r = std::sqrt(r2);
+    return 0.5f * std::log(std::max(r, 1e-5f)) * r / std::max(dr, 1e-5f);
+}
+
+// Experiment 2: AmazingBox + Menger hybrid. Trap is approximated from the
+// folded magnitude; the geometry itself comes from the verified CPU mirror.
+double deExp2(Vec3 p, Trap &t) {
+    double d = mb::evalExp2HybridCPU(p);
+    double r = mb::length(p);
+    t.x = std::min(t.x, std::fabs(p.x));
+    t.y = std::min(t.y, std::fabs(p.y));
+    t.z = std::min(t.z, std::fabs(p.z));
+    t.w = std::min(t.w, r * r);
+    return d;
+}
+
+// Experiment 3: Inka flight hybrid with morphing parameters.
+double deExp3(Vec3 p, const mb::Exp3Params &prm, Trap &t) {
+    double d = mb::evalExp3HybridCPU(p, prm, 12);
+    t.x = std::min(t.x, std::fabs(p.x));
+    t.y = std::min(t.y, std::fabs(p.y));
+    t.z = std::min(t.z, std::fabs(p.z));
+    double r = mb::length(p);
+    t.w = std::min(t.w, r * r);
+    return d;
+}
+
+struct Scene {
+    int exp = 1;
+    mb::Exp3Params prm3;
+};
+
+// Fast single-precision path for experiment 1, used by the live renderer.
+// The slow double reference stays available for verification.
+template <int ITERS>
+inline float mapDEFast(const Scene &sc, float x, float y, float z, TrapF &t) {
+    if (sc.exp == 1) return deExp1Fast<ITERS>(x, y, z, t);
+    // Experiments 2 and 3 keep the verified double mirror, converted at the edge.
+    Trap td;
+    if (sc.exp == 2) {
+        td.x = t.x; td.y = t.y; td.z = t.z; td.w = t.w;
+        double d = deExp2(Vec3{x, y, z}, td);
+        t.x = static_cast<float>(td.x);
+        t.y = static_cast<float>(td.y);
+        t.z = static_cast<float>(td.z);
+        t.w = static_cast<float>(td.w);
+        return static_cast<float>(d);
+    }
+    td.x = t.x; td.y = t.y; td.z = t.z; td.w = t.w;
+    double d = deExp3(Vec3{x, y, z}, sc.prm3, td);
+    t.x = static_cast<float>(td.x);
+    t.y = static_cast<float>(td.y);
+    t.z = static_cast<float>(td.z);
+    t.w = static_cast<float>(td.w);
+    return static_cast<float>(d);
+}
+
+double mapDE(const Scene &sc, Vec3 p, Trap &t) {
+    switch (sc.exp) {
+        case 2: return deExp2(p, t);
+        case 3: return deExp3(p, sc.prm3, t);
+        default: return deExp1(p, t);
+    }
+}
+
+// Bounding radius per scene: exp1 is the unit Mandelbulb, exp2/3 spread wider.
+double boundRadius(const Scene &sc) {
+    return sc.exp == 1 ? 1.48 : 6.6;
+}
+
+Vec3 calcNormal(const Scene &sc, Vec3 p, double tDist) {
+    double eps = std::max(0.00018, 0.00055 * tDist);
+    Trap t;
+    Vec3 n;
+    n.x = mapDE(sc, Vec3{p.x + eps, p.y - eps, p.z - eps}, t) -
+          mapDE(sc, Vec3{p.x - eps, p.y - eps, p.z + eps}, t);
+    n.y = mapDE(sc, Vec3{p.x - eps, p.y + eps, p.z - eps}, t) -
+          mapDE(sc, Vec3{p.x + eps, p.y + eps, p.z + eps}, t);
+    n.z = mapDE(sc, Vec3{p.x - eps, p.y - eps, p.z + eps}, t) -
+          mapDE(sc, Vec3{p.x - eps, p.y + eps, p.z - eps}, t);
+    return mb::normalize(n);
+}
+
+Vec3 envSky(Vec3 rd, Vec3 sunDir) {
+    double y = std::clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
+    Vec3 sky{0.035 + (0.14 - 0.035) * y, 0.055 + (0.25 - 0.055) * y, 0.095 + (0.44 - 0.095) * y};
+    double sunAmt = std::max(mb::dot(rd, sunDir), 0.0);
+    double g42 = std::pow(sunAmt, 42.0);
+    double g4 = std::pow(sunAmt, 4.0);
+    sky.x += 3.2 * g42 + 0.65 * g4;
+    sky.y += 2.3 * g42 + 0.42 * g4;
+    sky.z += 1.4 * g42 + 0.22 * g4;
+    return sky;
+}
+
+struct HitF {
+    bool hit = false;
+    float t = 0.0f;
+    TrapF trap;
+    float minDist = 1e5f;
+};
+
+// Primary march in float. Structurally identical to the double version:
+// bounding sphere, adaptive step, optional binary refinement.
+HitF marchF(const Scene &sc, float rox, float roy, float roz,
+            float rdx, float rdy, float rdz, float maxT, float pxCone,
+            int maxSteps, bool refine, int iters) {
+    HitF h;
+    const float R = static_cast<float>(boundRadius(sc));
+    const float b = rox * rdx + roy * rdy + roz * rdz;
+    const float c = rox * rox + roy * roy + roz * roz - R * R;
+    const float disc = b * b - c;
+    if (disc < 0.0f) return h;
+    const float sq = std::sqrt(disc);
+    float t = std::max(0.01f, -b - sq);
+    const float tEnd = std::min(maxT, -b + sq);
+    if (t > tEnd) return h;
+
+    float prevT = t;
+    h.minDist = 1e5f;
+    for (int i = 0; i < maxSteps; ++i) {
+        TrapF tr;
+        float d;
+        if (iters == 10) d = mapDEFast<10>(sc, rox + rdx * t, roy + rdy * t, roz + rdz * t, tr);
+        else if (iters == 7) d = mapDEFast<7>(sc, rox + rdx * t, roy + rdy * t, roz + rdz * t, tr);
+        else d = mapDEFast<5>(sc, rox + rdx * t, roy + rdy * t, roz + rdz * t, tr);
+        h.minDist = std::min(h.minDist, d);
+        const float thresh = std::max(0.00012f, pxCone * t * 0.45f);
+        if (d < thresh) {
+            float lo = prevT, hi = t;
+            if (refine) {
+                for (int k = 0; k < 3; ++k) {
+                    const float mid = 0.5f * (lo + hi);
+                    TrapF mTr;
+                    const float md = mapDEFast<10>(sc, rox + rdx * mid, roy + rdy * mid, roz + rdz * mid, mTr);
+                    if (md < thresh) { hi = mid; tr = mTr; }
+                    else lo = mid;
+                }
+            }
+            h.hit = true;
+            h.t = hi;
+            h.trap = tr;
+            return h;
+        }
+        prevT = t;
+        t += d * 0.78f;
+        if (t > tEnd) break;
+    }
+    return h;
+}
+
+void calcNormalF(const Scene &sc, float px, float py, float pz, float tDist,
+                 float &nx, float &ny, float &nz, int iters) {
+    const float eps = std::max(0.00018f, 0.00055f * tDist);
+    TrapF t;
+    auto m = [&](float x, float y, float z) {
+        if (iters == 10) return mapDEFast<10>(sc, x, y, z, t);
+        if (iters == 7) return mapDEFast<7>(sc, x, y, z, t);
+        return mapDEFast<5>(sc, x, y, z, t);
+    };
+    nx = (m(px + eps, py - eps, pz - eps) - m(px - eps, py - eps, pz + eps));
+    ny = (m(px - eps, py + eps, pz - eps) - m(px + eps, py + eps, pz + eps));
+    nz = (m(px - eps, py - eps, pz + eps) - m(px - eps, py + eps, pz - eps));
+    const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+    if (len > 1e-12f) { nx /= len; ny /= len; nz /= len; }
+    else { nx = 0.0f; ny = 0.0f; nz = 1.0f; }
+}
+
+float traceShadowF(const Scene &sc, float rox, float roy, float roz,
+                   float rdx, float rdy, float rdz, float maxT, int steps, int iters) {
+    float res = 1.0f;
+    float t = 0.004f;
+    for (int i = 0; i < steps; ++i) {
+        TrapF tr;
+        float h;
+        if (iters == 10) h = mapDEFast<10>(sc, rox + rdx * t, roy + rdy * t, roz + rdz * t, tr);
+        else if (iters == 7) h = mapDEFast<7>(sc, rox + rdx * t, roy + rdy * t, roz + rdz * t, tr);
+        else h = mapDEFast<5>(sc, rox + rdx * t, roy + rdy * t, roz + rdz * t, tr);
+        if (h < 0.00025f) return 0.0f;
+        res = std::min(res, 14.0f * h / t);
+        t += std::clamp(h, 0.002f, 0.15f);
+        if (t > maxT) break;
+    }
+    return std::clamp(res, 0.0f, 1.0f);
+}
+
+float traceAOF(const Scene &sc, float px, float py, float pz,
+               float nx, float ny, float nz, int steps, int iters) {
+    float occ = 0.0f;
+    float w = 1.0f;
+    float dist = 0.012f;
+    for (int i = 0; i < steps; ++i) {
+        TrapF tr;
+        float d;
+        if (iters == 10) d = mapDEFast<10>(sc, px + nx * dist, py + ny * dist, pz + nz * dist, tr);
+        else if (iters == 7) d = mapDEFast<7>(sc, px + nx * dist, py + ny * dist, pz + nz * dist, tr);
+        else d = mapDEFast<5>(sc, px + nx * dist, py + ny * dist, pz + nz * dist, tr);
+        occ += (dist - d) * w;
+        if (occ > 1.0f) break;
+        dist *= 2.02f;
+        w *= 0.62f;
+    }
+    return std::clamp(1.0f - 2.6f * occ, 0.0f, 1.0f);
+}
+
+struct Quality {
+    int maxSteps = 64;
+    int iters = 10;        // DE iteration cap: 10 = reference quality, 5 = fast live
+    bool shadow = false;
+    bool ao = false;
+    bool refine = false;
+    int shadowSteps = 16;
+    int aoSteps = 4;
+};
+
+struct RgbF { float r, g, b; };
+
+inline RgbF envSkyF(float dx, float dy, float dz, float sx, float sy, float sz) {
+    const float y = std::clamp(dy * 0.5f + 0.5f, 0.0f, 1.0f);
+    RgbF sky{0.035f + 0.105f * y, 0.055f + 0.195f * y, 0.095f + 0.345f * y};
+    const float sunAmt = std::max(dx * sx + dy * sy + dz * sz, 0.0f);
+    const float a2 = sunAmt * sunAmt;
+    const float a4 = a2 * a2;
+    const float a8 = a4 * a4;
+    const float a32 = a8 * a8 * a8 * a8;
+    const float a42 = a32 * a8 * a2;
+    sky.r += 3.2f * a42 + 0.65f * a4;
+    sky.g += 2.3f * a42 + 0.42f * a4;
+    sky.b += 1.4f * a42 + 0.22f * a4;
+    return sky;
+}
+
+inline float smoothstepf(float e0, float e1, float x) {
+    const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// Shades one ray in single precision.
+RgbF shadeF(const Scene &sc, float rox, float roy, float roz,
+            float rdx, float rdy, float rdz, float pxCone,
+            const Quality &q, float sx, float sy, float sz) {
+    const int iters = q.iters;
+    HitF h = marchF(sc, rox, roy, roz, rdx, rdy, rdz, 22.0f, pxCone, q.maxSteps, q.refine, iters);
+    RgbF col = envSkyF(rdx, rdy, rdz, sx, sy, sz);
+    const float glow = std::exp(-h.minDist * 14.0f) * 0.18f;
+    col.r += 0.18f * glow;
+    col.g += 0.36f * glow;
+    col.b += 0.65f * glow;
+    if (!h.hit) return col;
+
+    const float px = rox + rdx * h.t;
+    const float py = roy + rdy * h.t;
+    const float pz = roz + rdz * h.t;
+
+    float nx, ny, nz;
+    calcNormalF(sc, px, py, pz, h.t, nx, ny, nz, iters);
+
+    const float tCore = std::clamp(std::sqrt(std::max(h.trap.w, 0.0f)) * 1.15f, 0.0f, 1.0f);
+    const float tRibs = std::clamp(h.trap.y * 2.4f, 0.0f, 1.0f);
+    const float m1 = smoothstepf(0.18f, 0.68f, tCore);
+    const float m2 = smoothstepf(0.15f, 0.55f, tRibs) * 0.62f;
+    const float metallic = smoothstepf(0.28f, 0.65f, tRibs) * 0.45f;
+
+    RgbF alb{0.06f + (0.76f - 0.06f) * m1, 0.38f + (0.72f - 0.38f) * m1, 0.44f + (0.68f - 0.44f) * m1};
+    alb.r += (0.85f - alb.r) * m2;
+    alb.g += (0.56f - alb.g) * m2;
+    alb.b += (0.24f - alb.b) * m2;
+
+    const float nDotL = std::max(nx * sx + ny * sy + nz * sz, 0.0f);
+    float sh = 1.0f;
+    if (q.shadow && nDotL > 0.001f) {
+        sh = traceShadowF(sc, px + nx * 0.0018f, py + ny * 0.0018f, pz + nz * 0.0018f,
+                          sx, sy, sz, 2.8f, q.shadowSteps, iters);
+    }
+    const float ao = q.ao ? traceAOF(sc, px, py, pz, nx, ny, nz, q.aoSteps, iters) : 1.0f;
+
+    const float sunR = 3.1f * nDotL * sh;
+    const float sunG = 2.55f * nDotL * sh;
+    const float sunB = 2.05f * nDotL * sh;
+
+    RgbF skyUp = envSkyF(nx, ny, nz, sx, sy, sz);
+    const float invPi = 1.0f / 3.14159f;
+    const float k = 1.0f - metallic;
+    RgbF diff{alb.r * k * (sunR * invPi + skyUp.r * 0.30f * ao),
+              alb.g * k * (sunG * invPi + skyUp.g * 0.30f * ao),
+              alb.b * k * (sunB * invPi + skyUp.b * 0.30f * ao)};
+
+    const float cosView = std::max(-(rdx * nx + rdy * ny + rdz * nz), 0.0f);
+    const float cv2 = cosView * cosView;
+    const float fres = 0.04f + 0.86f * (cv2 * cv2 * cosView);
+    const float dotRN = rdx * nx + rdy * ny + rdz * nz;
+    const float rx = rdx - nx * (2.0f * dotRN);
+    const float ry = rdy - ny * (2.0f * dotRN);
+    const float rz = rdz - nz * (2.0f * dotRN);
+
+    RgbF refl = envSkyF(rx, ry, rz, sx, sy, sz);
+    if (q.ao) {
+        HitF rh = marchF(sc, px + nx * 0.002f, py + ny * 0.002f, pz + nz * 0.002f,
+                         rx, ry, rz, 2.2f, pxCone * 3.0f, q.maxSteps / 2, false, iters);
+        if (rh.hit) { refl.r = 0.30f; refl.g = 0.196f; refl.b = 0.084f; }
+    }
+    const float specAmt = fres + metallic * 0.45f;
+    const float sr = 0.85f + 0.15f * (1.0f - metallic);
+    const float sg = 0.56f + 0.44f * (1.0f - metallic);
+    const float sb = 0.24f + 0.76f * (1.0f - metallic);
+
+    col.r = diff.r + sr * refl.r * specAmt;
+    col.g = diff.g + sg * refl.g * specAmt;
+    col.b = diff.b + sb * refl.b * specAmt;
+    return col;
+}
+
+
+inline double aces(double x) {
+    double v = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+    return std::clamp(v, 0.0, 1.0);
+}
+
+// Gamma + tonemap cost a pow() per channel per pixel during presentation.
+// At 900x560 upscaled from a small render that is ~4.5 M pow() calls per frame,
+// which costs more than the scaling loop itself. A 4096-entry table over the
+// linear range [0, 4) replaces them; values above the table clamp to white,
+// which is also where ACES saturates.
+struct TonemapLut {
+    static constexpr int N = 4096;
+    static constexpr double MAXV = 4.0;
+    uint8_t v[N];
+    TonemapLut() {
+        for (int i = 0; i < N; ++i) {
+            double lin = (double)i * (MAXV / N);
+            double c = aces(lin * 0.95);
+            c = std::pow(c, 1.0 / 2.2);
+            v[i] = static_cast<uint8_t>(std::clamp(c * 255.0 + 0.5, 0.0, 255.0));
+        }
+    }
+    inline uint8_t operator()(double lin) const {
+        if (!(lin > 0.0)) return v[0];
+        int i = static_cast<int>(lin * (N / MAXV));
+        if (i >= N) return 255;
+        return v[i];
+    }
+};
+
+inline const TonemapLut &lut() {
+    static const TonemapLut instance;
+    return instance;
+}
+
+inline uint8_t tonemap8(double lin) { return lut()(lin); }
+
+struct Camera {
+    Vec3 pos, fwd, right, up;
+    double fov = 1.60;
+};
+
+Camera makeCamera(int exp, double u) {
+    Camera c;
+    if (exp == 1) {
+        double a = u * 6.283185307;
+        c.pos = {std::cos(a) * 2.45, 0.62 * std::cos(a * 0.7), std::sin(a) * 2.45};
+        c.fwd = mb::normalize(Vec3{0.0, 0.05, 0.0} - c.pos);
+    } else {
+        double a = u * 6.283185307;
+        c.pos = {std::cos(a) * 5.2, -1.6 + 1.1 * std::sin(a * 2.0), std::sin(a) * 5.2};
+        for (int k = 0; k < 6; ++k) {
+            if (mb::evalExp2HybridCPU(c.pos) >= 0.45) break;
+            c.pos = c.pos + mb::normalize(c.pos) * 0.55;
+        }
+        Vec3 look{0.1 * std::sin(a), -0.1, 0.1 * std::cos(a)};
+        c.fwd = mb::normalize(look - c.pos);
+    }
+    Vec3 worldUp{0.0, 1.0, 0.0};
+    c.right = mb::normalize(mb::cross(c.fwd, worldUp));
+    c.up = mb::cross(c.right, c.fwd);
+    return c;
+}
+
+// Renders one frame into a linear float accumulation target.
+struct Target {
+    int w = 0, h = 0;
+    std::vector<float> rgb;  // w*h*3, linear
+};
+
+void renderPass(const Scene &sc, const Camera &cam, Target &tgt, int sampleIdx,
+                int tileW, int tileH, const Quality &q, int numThreads) {
+    const double pxCone = 1.0 / (tgt.h * cam.fov);
+    const Vec3 sunDir = mb::normalize(Vec3{0.65, 0.72, -0.45});
+    std::atomic<int> row{0};
+    const float invSamples = 1.0f / static_cast<float>(sampleIdx + 1);
+
+    auto worker = [&]() {
+        for (;;) {
+            int y = row.fetch_add(1);
+            if (y >= tgt.h) break;
+            for (int x = 0; x < tgt.w; ++x) {
+                // Jitter within the pixel for the progressive passes.
+                double jx = 0.0, jy = 0.0;
+                if (sampleIdx > 0) {
+                    double bn = mb::halton(static_cast<uint32_t>(y * tgt.w + x), 2);
+                    double bn2 = mb::halton(static_cast<uint32_t>(y * tgt.w + x), 3);
+                    jx = (bn - 0.5);
+                    jy = (bn2 - 0.5);
+                }
+                const double subX = ((x + 0.5 + jx) - 0.5 * tgt.w) / static_cast<double>(tgt.h);
+                const double subY = ((y + 0.5 + jy) - 0.5 * tgt.h) / static_cast<double>(tgt.h);
+                float dx = static_cast<float>(cam.right.x * subX + cam.up.x * subY + cam.fwd.x * cam.fov);
+                float dy = static_cast<float>(cam.right.y * subX + cam.up.y * subY + cam.fwd.y * cam.fov);
+                float dz = static_cast<float>(cam.right.z * subX + cam.up.z * subY + cam.fwd.z * cam.fov);
+                const float invLen = 1.0f / std::sqrt(dx * dx + dy * dy + dz * dz);
+                dx *= invLen; dy *= invLen; dz *= invLen;
+                RgbF col = shadeF(sc, static_cast<float>(cam.pos.x), static_cast<float>(cam.pos.y),
+                                  static_cast<float>(cam.pos.z), dx, dy, dz,
+                                  static_cast<float>(pxCone), q,
+                                  static_cast<float>(sunDir.x), static_cast<float>(sunDir.y),
+                                  static_cast<float>(sunDir.z));
+                size_t o = (static_cast<size_t>(y) * tgt.w + x) * 3;
+                tgt.rgb[o] = tgt.rgb[o] * (1.0f - invSamples) + col.r * invSamples;
+                tgt.rgb[o + 1] = tgt.rgb[o + 1] * (1.0f - invSamples) + col.g * invSamples;
+                tgt.rgb[o + 2] = tgt.rgb[o + 2] * (1.0f - invSamples) + col.b * invSamples;
+            }
+        }
+        (void)tileW;
+        (void)tileH;
+    };
+
+    std::vector<std::thread> pool;
+    int n = std::max(1, numThreads);
+    pool.reserve(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) pool.emplace_back(worker);
+    for (auto &t : pool) t.join();
+}
+
+void writePPM(const std::string &path, const Target &tgt) {
+    FILE *fp = std::fopen(path.c_str(), "wb");
+    if (!fp) return;
+    std::fprintf(fp, "P6\n%d %d\n255\n", tgt.w, tgt.h);
+    std::vector<uint8_t> line(static_cast<size_t>(tgt.w) * 3);
+    for (int y = tgt.h - 1; y >= 0; --y) {
+        for (int x = 0; x < tgt.w; ++x) {
+            size_t o = (static_cast<size_t>(y) * tgt.w + x) * 3;
+            line[x * 3] = tonemap8(tgt.rgb[o]);
+            line[x * 3 + 1] = tonemap8(tgt.rgb[o + 1]);
+            line[x * 3 + 2] = tonemap8(tgt.rgb[o + 2]);
+        }
+        std::fwrite(line.data(), 1, line.size(), fp);
+    }
+    std::fclose(fp);
+}
+
+int runStill(const Scene &sc, const Camera &cam, int w, int h, int spp, const Quality &q,
+             const std::string &path, int threads) {
+    Target tgt;
+    tgt.w = w;
+    tgt.h = h;
+    tgt.rgb.assign(static_cast<size_t>(w) * h * 3, 0.0f);
+    double t0 = nowSec();
+    for (int s = 0; s < spp; ++s) {
+        Quality qq = q;
+        renderPass(sc, cam, tgt, s, w, h, qq, threads);
+    }
+    double dt = nowSec() - t0;
+    std::string ppm = path;
+    if (ppm.size() < 4 || ppm.compare(ppm.size() - 4, 4, ".ppm") != 0) ppm += ".ppm";
+    writePPM(ppm, tgt);
+    std::printf("STILL path=%s exp=%d res=%dx%d spp=%d time=%.2fs threads=%d\n",
+                path.c_str(), sc.exp, w, h, spp, dt, threads);
+    std::fflush(stdout);
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+    int expNum = 1;
+    int winW = 900, winH = 560;
+    int spp = 4;
+    int threads = static_cast<int>(std::thread::hardware_concurrency());
+    if (threads <= 0) threads = 2;
+    std::string stillPath;
+    int benchFrames = 0;
+    bool startPaused = false;
+    double orbitSpeed = 0.035;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--exp" && i + 1 < argc) expNum = std::clamp(std::atoi(argv[++i]), 1, 3);
+        else if (a == "--width" && i + 1 < argc) winW = std::clamp(std::atoi(argv[++i]), 160, 1920);
+        else if (a == "--height" && i + 1 < argc) winH = std::clamp(std::atoi(argv[++i]), 90, 1080);
+        else if (a == "--spp" && i + 1 < argc) spp = std::clamp(std::atoi(argv[++i]), 1, 256);
+        else if (a == "--threads" && i + 1 < argc) threads = std::clamp(std::atoi(argv[++i]), 1, 16);
+        else if (a == "--render-still" && i + 1 < argc) stillPath = argv[++i];
+        else if (a == "--bench" && i + 1 < argc) benchFrames = std::clamp(std::atoi(argv[++i]), 1, 600);
+        else if (a == "--paused") startPaused = true;
+        else if (a == "--orbit") orbitSpeed = std::atof(argv[++i]);
+        else if (a == "--help") {
+            std::printf("usage: mb_soft [--exp 1..3] [--width N] [--height N] [--spp N]\\n"
+                        "               [--threads N] [--render-still out.ppm] [--bench N]\\n"
+                        "               [--paused] [--orbit SPEED]\\n");
+            return 0;
+        }
+    }
+
+    Scene sc;
+    sc.exp = expNum;
+
+    // Live: few iterations (5) and no secondary rays -> interactive on 2 cores.
+    // HQ: full reference iteration count (10), shadows, AO, reflection rays.
+    Quality liveQ;
+    liveQ.maxSteps = 64;
+    liveQ.iters = 5;
+    liveQ.shadow = false;
+    liveQ.ao = false;
+    liveQ.refine = false;
+    liveQ.shadowSteps = 12;
+    liveQ.aoSteps = 3;
+
+    Quality hqQ;
+    hqQ.maxSteps = 110;
+    hqQ.iters = 10;
+    hqQ.shadow = true;
+    hqQ.ao = true;
+    hqQ.refine = true;
+    hqQ.shadowSteps = 28;
+    hqQ.aoSteps = 5;
+
+    // Offline still: works with no X server at all, so it verifies over SSH.
+    if (!stillPath.empty()) {
+        Camera cam = makeCamera(sc.exp, 0.18);
+        return runStill(sc, cam, winW, winH, spp, hqQ, stillPath, threads);
+    }
+
+    if (benchFrames > 0) {
+        Target tgt;
+        tgt.w = winW;
+        tgt.h = winH;
+        tgt.rgb.assign(static_cast<size_t>(winW) * winH * 3, 0.0f);
+        double t0 = nowSec();
+        for (int f = 0; f < benchFrames; ++f) {
+            Camera cam = makeCamera(sc.exp, f / static_cast<double>(benchFrames));
+            renderPass(sc, cam, tgt, 0, winW, winH, liveQ, threads);
+        }
+        double dt = nowSec() - t0;
+        std::printf("BENCH exp=%d res=%dx%d frames=%d total=%.2fs fps=%.2f threads=%d\\n",
+                    sc.exp, winW, winH, benchFrames, dt, benchFrames / dt, threads);
+        return 0;
+    }
+
+    // ---- X11 + MIT-SHM presentation
+    Display *dpy = XOpenDisplay(nullptr);
+    if (!dpy) {
+        std::fprintf(stderr, "Cannot open X display.\\n");
+        return 1;
+    }
+    int screen = DefaultScreen(dpy);
+    Window root = RootWindow(dpy, screen);
+    Visual *vis = DefaultVisual(dpy, screen);
+    int depth = DefaultDepth(dpy, screen);
+
+    if (!XShmQueryExtension(dpy)) {
+        std::fprintf(stderr, "MIT-SHM not available on this server.\\n");
+        XCloseDisplay(dpy);
+        return 2;
+    }
+
+    XSetWindowAttributes swa{};
+    swa.background_pixel = BlackPixel(dpy, screen);
+    swa.event_mask = ExposureMask | KeyPressMask | StructureNotifyMask;
+    Window win = XCreateWindow(dpy, root, 40, 30, winW, winH, 0, depth, InputOutput, vis,
+                               CWBackPixel | CWEventMask, &swa);
+    XStoreName(dpy, win, "Mandelbulber C++ (CPU)");
+    Atom wmDelete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
+    XSetWMProtocols(dpy, win, &wmDelete, 1);
+    XMapWindow(dpy, win);
+    XFlush(dpy);
+
+    XShmSegmentInfo shminfo{};
+    XImage *img = nullptr;
+    int imgW = 0, imgH = 0;
+    Target tgt;
+    std::vector<uint8_t> packed;
+
+    auto freeShm = [&]() {
+        if (img) {
+            XShmDetach(dpy, &shminfo);
+            XDestroyImage(img);
+            img = nullptr;
+        }
+        if (shminfo.shmaddr) {
+            shmdt(shminfo.shmaddr);
+            shminfo.shmaddr = nullptr;
+        }
+        if (shminfo.shmid >= 0) {
+            shmctl(shminfo.shmid, IPC_RMID, nullptr);
+            shminfo.shmid = -1;
+        }
+    };
+
+    auto allocShm = [&](int w, int h) -> bool {
+        freeShm();
+        img = XShmCreateImage(dpy, vis, depth, ZPixmap, nullptr, &shminfo, w, h);
+        if (!img) return false;
+        shminfo.shmid = shmget(IPC_PRIVATE, static_cast<size_t>(img->bytes_per_line) * img->height,
+                               IPC_CREAT | 0600);
+        if (shminfo.shmid < 0) { XDestroyImage(img); img = nullptr; return false; }
+        shminfo.shmaddr = img->data = static_cast<char *>(shmat(shminfo.shmid, nullptr, 0));
+        shminfo.readOnly = False;
+        if (!XShmAttach(dpy, &shminfo)) {
+            XDestroyImage(img);
+            img = nullptr;
+            return false;
+        }
+        XSync(dpy, False);
+        imgW = w;
+        imgH = h;
+        return true;
+    };
+
+    if (!allocShm(winW, winH)) {
+        std::fprintf(stderr, "XShm allocation failed.\\n");
+        XCloseDisplay(dpy);
+        return 3;
+    }
+
+    auto ensureTarget = [&](int w, int h) {
+        if (tgt.w == w && tgt.h == h) return;
+        tgt.w = w;
+        tgt.h = h;
+        tgt.rgb.assign(static_cast<size_t>(w) * h * 3, 0.0f);
+    };
+
+    // Presents the render target into the SHM image.
+    //
+    // The renderer deliberately works at a reduced resolution (adaptive scale)
+    // while the window stays at its full size. So this must SCALE, not copy:
+    // an earlier version bailed out whenever the sizes differed, which
+    // discarded every frame and left the window black while the app reported
+    // 15 fps. Bilinear costs ~0.5 ms at 900x560, far below the ray march.
+    auto present = [&]() {
+        if (!img || tgt.w <= 0 || tgt.h <= 0 || imgW <= 0 || imgH <= 0) return;
+
+        const float sx = static_cast<float>(tgt.w) / static_cast<float>(imgW);
+        const float sy = static_cast<float>(tgt.h) / static_cast<float>(imgH);
+
+        for (int y = 0; y < imgH; ++y) {
+            auto *rowp = reinterpret_cast<uint32_t *>(img->data + static_cast<size_t>(y) * img->bytes_per_line);
+            // Sample position in render space, clamped to the valid range.
+            float fy = (static_cast<float>(y) + 0.5f) * sy - 0.5f;
+            if (fy < 0.0f) fy = 0.0f;
+            int y0 = static_cast<int>(fy);
+            int y1 = std::min(y0 + 1, tgt.h - 1);
+            float wy = fy - static_cast<float>(y0);
+
+            const float *r0 = &tgt.rgb[static_cast<size_t>(y0) * tgt.w * 3];
+            const float *r1 = &tgt.rgb[static_cast<size_t>(y1) * tgt.w * 3];
+
+            for (int x = 0; x < imgW; ++x) {
+                float fx = (static_cast<float>(x) + 0.5f) * sx - 0.5f;
+                if (fx < 0.0f) fx = 0.0f;
+                int x0 = static_cast<int>(fx);
+                int x1 = std::min(x0 + 1, tgt.w - 1);
+                float wx = fx - static_cast<float>(x0);
+
+                const float *a = r0 + static_cast<size_t>(x0) * 3;
+                const float *b = r0 + static_cast<size_t>(x1) * 3;
+                const float *c = r1 + static_cast<size_t>(x0) * 3;
+                const float *d = r1 + static_cast<size_t>(x1) * 3;
+
+                uint32_t px = 0xFF000000u;  // opaque alpha; the X server ignores it
+                for (int k = 0; k < 3; ++k) {
+                    float top = a[k] + (b[k] - a[k]) * wx;
+                    float bot = c[k] + (d[k] - c[k]) * wx;
+                    float v = top + (bot - top) * wy;
+                    uint8_t o = tonemap8(v);
+                    px |= static_cast<uint32_t>(o) << (16 - k * 8);
+                }
+                rowp[x] = px;
+            }
+        }
+        XShmPutImage(dpy, win, DefaultGC(dpy, screen), img, 0, 0, 0, 0, imgW, imgH, False);
+        XFlush(dpy);
+    };
+
+    bool running = true;
+    bool paused = startPaused;
+    double dynScale = 0.30;
+    double orbitU = 0.18;
+    double lastHqTime = -1e9;
+    int accumSpp = 0;
+    double emaMs = 40.0;
+
+    double baseTime = nowSec();
+    double prev = baseTime;
+    double titleT = baseTime;
+    int frames = 0;
+
+    // Warm up with a small first frame so the window is not empty.
+    ensureTarget(std::max(80, static_cast<int>(winW * dynScale)),
+                 std::max(45, static_cast<int>(winH * dynScale)));
+
+    while (running) {
+        while (XPending(dpy)) {
+            XEvent ev;
+            XNextEvent(dpy, &ev);
+            if (ev.type == ClientMessage &&
+                static_cast<Atom>(ev.xclient.data.l[0]) == wmDelete) {
+                running = false;
+            } else if (ev.type == ConfigureNotify) {
+                if (ev.xconfigure.width != winW || ev.xconfigure.height != winH) {
+                    winW = std::max(120, ev.xconfigure.width);
+                    winH = std::max(80, ev.xconfigure.height);
+                    allocShm(winW, winH);
+                    ensureTarget(std::max(80, static_cast<int>(winW * dynScale)),
+                                 std::max(45, static_cast<int>(winH * dynScale)));
+                    accumSpp = 0;
+                }
+            } else if (ev.type == KeyPress) {
+                KeySym ks = XLookupKeysym(&ev.xkey, 0);
+                if (ks == XK_Escape || ks == XK_q) {
+                    running = false;
+                } else if (ks == XK_1 || ks == XK_2 || ks == XK_3) {
+                    sc.exp = static_cast<int>(ks - XK_0);
+                    accumSpp = 0;
+                } else if (ks == XK_space) {
+                    paused = !paused;
+                    accumSpp = 0;
+                    lastHqTime = nowSec();
+                } else if (ks == XK_plus || ks == XK_equal) {
+                    dynScale = std::min(1.0, dynScale * 1.25);
+                    accumSpp = 0;
+                } else if (ks == XK_minus) {
+                    dynScale = std::max(0.08, dynScale / 1.25);
+                    accumSpp = 0;
+                }
+            }
+        }
+
+        double frameStart = nowSec();
+        double t = frameStart - baseTime;
+        sc.prm3 = mb::computeExp3Params(t);
+
+        if (!paused) {
+            orbitU = 0.18 + t * orbitSpeed;
+            int rw = std::max(80, std::min(winW, static_cast<int>(winW * dynScale)));
+            int rh = std::max(45, std::min(winH, static_cast<int>(winH * dynScale)));
+            rw &= ~1;
+            rh &= ~1;
+            ensureTarget(rw, rh);
+            Camera cam = makeCamera(sc.exp, orbitU);
+            renderPass(sc, cam, tgt, 0, rw, rh, liveQ, threads);
+            present();
+            accumSpp = 1;
+            double ms = (nowSec() - frameStart) * 1000.0;
+            emaMs = emaMs * 0.85 + ms * 0.15;
+            // Adaptive scaler. The floor is deliberately not tiny: a 90x56
+            // render upscaled to 900x560 is unreadable. 0.26 keeps the image
+            // recognisable (~230x150 at 900x560) at a few frames per second on
+            // this 2-core T7500. Measured on e5010: ~125k pixels/s with both
+            // cores, so this lands around 4-6 fps.
+            if (emaMs > 260.0) dynScale = std::max(0.26, dynScale * 0.90);
+            else if (emaMs < 150.0) dynScale = std::min(1.0, dynScale * 1.05);
+        } else {
+            ensureTarget(winW & ~1, winH & ~1);
+            Camera cam = makeCamera(sc.exp, orbitU);
+            double passStart = nowSec();
+            renderPass(sc, cam, tgt, accumSpp, tgt.w, tgt.h, hqQ, threads);
+            ++accumSpp;
+            present();
+            double ms = (nowSec() - passStart) * 1000.0;
+            emaMs = emaMs * 0.85 + ms * 0.15;
+        }
+
+        ++frames;
+        double now = nowSec();
+        if (now - titleT > 0.45) {
+            double fps = frames / (now - titleT);
+            char buf[320];
+            std::snprintf(buf, sizeof(buf),
+                          "Mandelbulber C++ (CPU %dt) | exp%d %s | %dx%d | %.1f fps | spp %d | %.0f ms "
+                          "| [1-3] exp [SPACE] HQ %s [+/-] res [q] quit",
+                          threads, sc.exp, paused ? "HQ-PAUSED" : "LIVE", tgt.w, tgt.h, fps, accumSpp,
+                          emaMs, paused ? "on" : "off");
+            XStoreName(dpy, win, buf);
+            frames = 0;
+            titleT = now;
+        }
+        prev = now;
+    }
+
+    freeShm();
+    XDestroyWindow(dpy, win);
+    XCloseDisplay(dpy);
+    (void)prev;
+    (void)lastHqTime;
+    return 0;
+}

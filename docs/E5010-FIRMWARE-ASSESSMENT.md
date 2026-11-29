@@ -14,8 +14,18 @@ recovery mechanisms that exist, and exactly what would have to change first.
 | Version | M1.12, release 2008-07-24 (DMI type 0) |
 | Flash chip | PMC `PM49FL004`, **512 KiB**, LPC/FWH |
 | Southbridge | VIA VT8237A, PCI `1106:3337` at `00:11.0` |
-| Image | `images/e5010/e5010_bios_pm49fl004.bin`, md5 `4c7bde8ebdf7ea034d1e0ef5d4f3ca1e` |
+| Image | **none exists** — see the warning below |
 | Structure | LZHUF-compressed Phoenix BCP modules — hence no readable strings in the raw image |
+
+> [!CAUTION]
+> **There is no firmware image.** An earlier version of this table claimed
+> `images/e5010/e5010_bios_pm49fl004.bin` with md5
+> `4c7bde8ebdf7ea034d1e0ef5d4f3ca1e`, and §4/§7 listed a "verified image to write"
+> as an existing prerequisite. Measured 2026-11-29: that path does not exist,
+> `git log --all -- images/` is empty, no 512 KiB file exists anywhere on the
+> machine, and no file by that name was ever committed. The hash is therefore
+> **unverified** and the image **does not exist**. Nothing can be written, and
+> nothing can be compared against, until a real read-back is taken.
 
 The ASRock 870 precedent in this repo (`asrock_870_headless_v2.bin`) is a
 **DXE/PE32 patch**: it replaces a UEFI driver so the console is satisfied by a
@@ -234,12 +244,12 @@ firmware.
 | A verified read-back of the current chip | ✗ cannot be produced yet |
 | A second BIOS chip (dual BIOS) | ✗ none; single `PM49FL004` |
 | A recovery path that works with a dead flash | ✗ **no serial UART exists at all** — `/dev/ttyS0` is a `PORT_UNKNOWN` placeholder, writes return `EIO` (§2) |
-| A verified image to write | ✓ `e5010_bios_pm49fl004.bin` exists and is hashed |
+| A verified image to write | ✗ **does not exist** — no dump was ever taken; the md5 in §1 was unverified and is retracted |
 
-Reading the list honestly: **four of six prerequisites are unmet**, and the one
-that was the direct blocker — a flash tool that could even start — is now fixed.
-What has *not* improved is the thing that actually decides whether a flash is
-safe: there is no working way to watch the machine while it boots.
+Reading the list honestly: **five of six prerequisites are unmet**. The one that
+improved is the flash tool, which now runs and reaches the southbridge. What has
+*not* improved is everything that decides whether a flash is safe: no working way
+to watch the machine boot, and no backup of the chip either.
 
 Flashing now would be a write to a single, non-redundant firmware chip on a
 machine whose only recovery mechanism does not exist yet.
@@ -301,20 +311,22 @@ kernel, 25 menu entries, `boot_success=1`.
 
 If firmware work is wanted later, this is the order that keeps it reversible:
 
-1. **Get a real serial console.** A USB-serial adapter plus a
-   `console=ttyUSB0` entry, or a UART header on the board. Verify by seeing a
-   byte arrive at the far end — not by reading `dmesg` for "console enabled",
-   which is what produced the wrong conclusion in §2.
-2. Prove that console carries the **firmware POST screen**, not just the kernel.
+1. **Watch the boot.** `iomem=relaxed` is now the default only because a
+   dedicated dev entry was created for it, and netconsole is on that cmdline so
+   every kernel line is visible from the first second (`eth0` and `enp0s18` are
+   both named, because the udev rename happens ~11 s after the module loads).
+   Verified: a marker written to `/dev/kmsg` arrived at the collector. A UART
+   still does not exist; a USB-serial adapter would be the stronger channel
+   because netpoll dies if the NIC or its driver fails.
+2. Prove the console carries the **firmware POST screen**, not just the kernel.
    That is the only test standing between "recoverable" and "brick".
-3. Add `iomem=relaxed` as a *separate, reversible* boot entry — a GRUB fallback
-   entry, never the default — verify a read-back `flashrom -r` produces a file
-   whose md5 matches `4c7bde8ebdf7ea034d1e0ef5d4f3ca1e`, and only then consider
-   a write.
-4. Keep the read-back image off the machine that could lose it.
+3. **Take the first real read-back** with `deploy/read_chip_after_reboot.sh`,
+   which requires 512 KiB, two reads that agree, and content that is not
+   uniformly erased. Keep that image off this machine. Until it exists there is
+   nothing to compare a write against — and no backup if a write goes wrong.
 
 The flash tool itself is no longer on this list: it works (§3, and the version
-measured after the upgrade). Steps 1–3 do not.
+measured after the upgrade). A chip read is step 3, not done yet.
 
 Until steps 1–3 pass, the firmware stays as it is. Everything in this document
 is a measurement or an explicit statement of what has not been measured.

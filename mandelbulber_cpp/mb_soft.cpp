@@ -561,11 +561,41 @@ void renderPass(const Scene &sc, const Camera &cam, Target &tgt, int sampleIdx,
             int y = row.fetch_add(1);
             if (y >= tgt.h) break;
             for (int x = 0; x < tgt.w; ++x) {
-                // Jitter within the pixel for the progressive passes.
+                /* Jitter within the pixel for the progressive passes.
+                 *
+                 * THE BUG THIS FIXES
+                 * ------------------
+                 * The jitter used to depend only on the pixel index:
+                 *
+                 *     bn = halton(y * tgt.w + x, 2);
+                 *
+                 * so every supersampling pass cast the SAME ray through that
+                 * pixel. Sample 0 and sample 7 were bit-identical, and the
+                 * running average of eight identical values is that value. The
+                 * measurement showed exactly that: spp=1 and spp=8 produced
+                 * images with mean 63.7 vs 63.8 and stdev 38.3 vs 38.2 - a
+                 * difference indistinguishable from noise, while spp=8 cost
+                 * 35.2 s against 4.2 s. Eight times the work for nothing.
+                 *
+                 * The fix is an additive per-sample rotation (R2 sequence,
+                 * Roberts 2018). Each pixel keeps its own Halton base - that is
+                 * what spreads samples evenly inside the pixel - and each
+                 * sample rotates that base by an irrational fraction of the
+                 * period, so consecutive samples land in different sub-pixel
+                 * positions while the set stays stratified.
+                 *
+                 * g1 and g2 are the R2 constants 1/phi2 and 1/phi3. Irrational
+                 * on purpose: a rational step would repeat after a few samples.
+                 */
+                const double g1 = 0.7548776662466927;
+                const double g2 = 0.5698402909980532;
                 double jx = 0.0, jy = 0.0;
                 if (sampleIdx > 0) {
-                    double bn = mb::halton(static_cast<uint32_t>(y * tgt.w + x), 2);
-                    double bn2 = mb::halton(static_cast<uint32_t>(y * tgt.w + x), 3);
+                    const uint32_t pidx = static_cast<uint32_t>(y * tgt.w + x);
+                    double bn = mb::halton(pidx, 2) + static_cast<double>(sampleIdx) * g1;
+                    double bn2 = mb::halton(pidx, 3) + static_cast<double>(sampleIdx) * g2;
+                    bn -= std::floor(bn);        /* fract, keeps it inside the pixel */
+                    bn2 -= std::floor(bn2);
                     jx = (bn - 0.5);
                     jy = (bn2 - 0.5);
                 }

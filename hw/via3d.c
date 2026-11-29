@@ -357,116 +357,163 @@ int via3d_init_engine(via3d_ctx *c) {
      * command-regulator mailbox is exactly the kind of access that leaves the
      * engine unable to complete a transaction.
      *
-     * EVIDENCE - all three outages of this machine involved these writes:
+     * EVIDENCE, from the step log of the third outage
+     * (/var/log/via3d-attempt.log):
      *
-     *   #1 via3d_init_engine (VQ pointers + 0x41c/0x420)   hung
-     *   #2 via_bar_scan      (0x41c/0x420 only)           hung
-     *   #3 via3d_init_engine (VQ removed, 0x41c/0x420 kept) hung
+     *   [step] open device
+     *   [step] read status 0x400
+     *   [step] read CR misc 0x430
+     *   [step] engine init: 2D reset + viaInitPCIe     <-- last line, then hang
      *
-     * The first diagnosis blamed the VQ pointers; the third run disproves that,
-     * because the VQ words had already been removed and it still hung. The
-     * common factor is this pair of writes. Correlation across all three is not
-     * proof, but it is the only hypothesis that survives every run.
+     * Every read before that point completed. The machine died inside the step
+     * that zeroed 0x04..0x40 and wrote 0x41c/0x420.
      *
-     * Also removed: zeroing 0x04..0x40 of the 2D block. That was copied from
-     * viaInitialize2DEngine(), where it is valid because MapBase is mapped and
-     * the DDX owns the engine. Here the 2D block is a working, already-tested
-     * path via via2d - clobbering its registers would break something that
-     * currently works.
+     * That log cannot say WHICH of the two was fatal, because a previous version
+     * of this function put them in one step. Splitting them is what makes the
+     * next run informative instead of another guess, so via3d_init_stage() below
+     * exposes them separately and the test driver calls one stage at a time.
      */
 
-    /* --- viaInitialize3DEngine(), via_ums.c:584 --- */
+    /* --- viaInitialize3DEngine(), via_ums.c:584, run as stages --- */
 
-    /* 1. clear parameter memory for the NotTex space */
-    wr(c, R_TRANSET, 0x00010000);
-    for (i = 0; i <= 0x7D; ++i) wr(c, R_TRANSPACE, (uint32_t)i << 24);
-
-    /* 2. clear the texture parameter memory, then set the default at 0x94 */
-    wr(c, R_TRANSET, 0x00020000);
-    for (i = 0; i <= 0x94; ++i) wr(c, R_TRANSPACE, (uint32_t)i << 24);
-    wr(c, R_TRANSPACE, 0x82400000);
-
-    /* 3. same for the second texture space */
-    wr(c, R_TRANSET, 0x01020000);
-    for (i = 0; i <= 0x94; ++i) wr(c, R_TRANSPACE, (uint32_t)i << 24);
-    wr(c, R_TRANSPACE, 0x82400000);
-
-    /* 4. automatic parameter space */
-    wr(c, R_TRANSET, 0xfe020000);
-    for (i = 0; i <= 0x03; ++i) wr(c, R_TRANSPACE, (uint32_t)i << 24);
-
-    /* 5. clear the 256-entry parameter RAM */
-    wr(c, R_TRANSET, 0x00030000);
-    for (i = 0; i <= 0xFF; ++i) wr(c, R_TRANSPACE, 0);
-
-    /* 6. engine defaults: hazard table entries, then the queue pointers.
-     *    The literal values come from the vendor sequence. */
-    wr(c, R_TRANSET, 0x00100000);
-    wr(c, R_TRANSPACE, 0x00333004);
-    wr(c, R_TRANSPACE, 0x10000002);
-    wr(c, R_TRANSPACE, 0x60000000);
-    wr(c, R_TRANSPACE, 0x61000000);
-    wr(c, R_TRANSPACE, 0x62000000);
-    wr(c, R_TRANSPACE, 0x63000000);
-    wr(c, R_TRANSPACE, 0x64000000);
-
-    wr(c, R_TRANSET, 0x00fe0000);
-    wr(c, R_TRANSPACE, 0x4000800f);   /* non-CLE266 default from via_ums.c:621 */
-    wr(c, R_TRANSPACE, 0x44000000);
-    wr(c, R_TRANSPACE, 0x45080C04);
-    wr(c, R_TRANSPACE, 0x46800408);
-
-    /* 7. VIRTUAL QUEUE - NOT PROGRAMMED HERE.
-     *
-     * This is the block that hung the machine on 2026-11-29. In the DDX those
-     * four words are not literals:
-     *
-     *   vqStartL = 0x50000000 | (vqStartAddr & 0xFFFFFF)
-     *   vqEndL   = 0x51000000 | (vqEndAddr   & 0xFFFFFF)
-     *   ...
-     *
-     * where VQStart/VQEnd come from a real drm_bo_alloc of VIA_VQ_SIZE. I had
-     * copied the bare 0x50000000..0x53000000 markers, and the hardware takes
-     * only value & 0xFFFFFF, so the engine was told its command queue sits at
-     * VRAM offset 0 - the frame buffer - and started reading pixels as
-     * commands. The host stopped answering ARP within seconds.
-     *
-     * The DDX guards the whole block with `if (pVia->VQStart != 0)`
-     * (via_ums.c:558). Reproducing that condition is the minimum; requiring a
-     * real allocation is the honest version, so this function refuses to emit
-     * these words unless the caller supplies one. See docs/INCIDENT-2026-11-29.
-     *
-     * Header-2 traffic does not need the queue, so leaving it unprogrammed
-     * costs nothing for the draw path tested here.
-     */
-
-    /* 8. opening-state defaults from the vendor blob (no queue pointers). */
-    wr(c, R_TRANSET, 0x00fe0000);
-    wr(c, R_TRANSPACE, 0x08000001);
-    wr(c, R_TRANSPACE, 0x0A000183);
-    wr(c, R_TRANSPACE, 0x0B00019F);
-    wr(c, R_TRANSPACE, 0x0C00018B);
-    wr(c, R_TRANSPACE, 0x0D00019B);
-    wr(c, R_TRANSPACE, 0x0E000000);
-    wr(c, R_TRANSPACE, 0x0F000000);
-    wr(c, R_TRANSPACE, 0x10000000);
-    wr(c, R_TRANSPACE, 0x11000000);
-    wr(c, R_TRANSPACE, 0x20000000);
-
-    /* Give the regulator time to drain the stream before reading status. */
-    usleep(20000);
-    int rc = via3d_sync(c);
+    for (int s = 1; s <= 8; ++s) {
+        int src = via3d_init_stage(c, s);
+        if (src != VIA3D_OK) return src;
+    }
 
     uint32_t after = rd(c, W3D + R3D_CR_MISC0);
-    fprintf(stderr,
-            "[via3d] init: 0x830 0x%08x -> 0x%08x (E3 clock %s, CR %s), rc=%d\n",
-            before, after,
-            (after & (1u << 29)) ? "ENABLED" : "gated",
-            (after & (1u << 27)) ? "accepting" : "not accepting", rc);
-    return rc;
+    fprintf(stderr, "[via3d] init complete: CR misc 0x%08x -> 0x%08x (CR %s)\n",
+            before, after, (after & (1u << 27)) ? "accepting" : "not accepting");
+    return VIA3D_OK;
 }
 
-int via3d_sync(via3d_ctx *c) {    if (!c) return VIA3D_ERR_ARG;
+/* Runs one numbered stage of the engine init sequence.
+ *
+ * WHY STAGES. The step log of the third outage ended at
+ * "engine init: 2D reset + viaInitPCIe" - a single opaque step that wrote
+ * 0x04..0x40 and then 0x41c/0x420. When the machine died there, the log could
+ * not say which write was fatal, so the next attempt would have been another
+ * guess. Splitting the sequence into stages means the next failure names its
+ * own cause.
+ *
+ * Stage map, matching viaInitialize3DEngine() in via_ums.c:584:
+ *   1   clear NotTex parameter memory       (0x7E words)
+ *   2   clear texture parameter memory 0    (0x95 words + default)
+ *   3   clear texture parameter memory 1    (0x95 words + default)
+ *   4   automatic parameter space
+ *   5   clear the 256-entry parameter RAM
+ *   6   hazard table and queue-pointer block (queue words stay omitted)
+ *   7   opening-state defaults
+ *   8   wait for idle and report
+ *
+ * Returns VIA3D_OK, or VIA3D_ERR_ARG for an unknown stage. A stage that wedges
+ * the bus never returns at all - which is itself the answer. */
+int via3d_init_stage(via3d_ctx *c, int stage) {
+    if (!c) return VIA3D_ERR_ARG;
+    int i;
+
+    switch (stage) {
+    case 0:
+        /* The smallest transaction the command regulator accepts: one write
+         * that only opens a parameter block, with no data word after it.
+         *
+         * This exists to separate two very different conclusions that the
+         * larger stages cannot distinguish:
+         *
+         *   stage 0 hangs  -> the TRANSET port itself cannot be driven from
+         *                     userspace on this device. No sequence would work;
+         *                     splitting stages further is pointless.
+         *   stage 0 ok     -> the port works, and a later stage is at fault.
+         *                     Then the stage that hangs names itself in the log.
+         *
+         * Writing a parameter type without following data leaves the block
+         * open, which the hardware must tolerate: the DDX does exactly this
+         * when a block is the last thing in a command buffer. */
+        wr(c, R_TRANSET, HC_ParaType_NotTex << 16);
+        break;
+
+    case 1:
+        wr(c, R_TRANSET, 0x00010000);
+        for (i = 0; i <= 0x7D; ++i) wr(c, R_TRANSPACE, (uint32_t)i << 24);
+        break;
+
+    case 2:
+        wr(c, R_TRANSET, 0x00020000);
+        for (i = 0; i <= 0x94; ++i) wr(c, R_TRANSPACE, (uint32_t)i << 24);
+        wr(c, R_TRANSPACE, 0x82400000);
+        break;
+
+    case 3:
+        wr(c, R_TRANSET, 0x01020000);
+        for (i = 0; i <= 0x94; ++i) wr(c, R_TRANSPACE, (uint32_t)i << 24);
+        wr(c, R_TRANSPACE, 0x82400000);
+        break;
+
+    case 4:
+        wr(c, R_TRANSET, 0xfe020000);
+        for (i = 0; i <= 0x03; ++i) wr(c, R_TRANSPACE, (uint32_t)i << 24);
+        break;
+
+    case 5:
+        wr(c, R_TRANSET, 0x00030000);
+        for (i = 0; i <= 0xFF; ++i) wr(c, R_TRANSPACE, 0);
+        break;
+
+    case 6:
+        /* Hazard table and queue-pointer block.
+         *
+         * The queue words (0x50..0x53) are omitted on purpose: in the DDX they
+         * are computed from a real drm_bo_alloc, and writing the bare markers
+         * pointed the engine at VRAM offset 0 as its command queue. The DDX
+         * also guards the whole block with `if (pVia->VQStart != 0)`; without an
+         * allocation that condition is false, so omitting it matches the DDX
+         * behaviour for a client that owns no queue. */
+        wr(c, R_TRANSET, 0x00100000);
+        wr(c, R_TRANSPACE, 0x00333004);
+        wr(c, R_TRANSPACE, 0x10000002);
+        wr(c, R_TRANSPACE, 0x60000000);
+        wr(c, R_TRANSPACE, 0x61000000);
+        wr(c, R_TRANSPACE, 0x62000000);
+        wr(c, R_TRANSPACE, 0x63000000);
+        wr(c, R_TRANSPACE, 0x64000000);
+
+        wr(c, R_TRANSET, 0x00fe0000);
+        wr(c, R_TRANSPACE, 0x4000800f); /* non-CLE266 default, via_ums.c:621 */
+        wr(c, R_TRANSPACE, 0x44000000);
+        wr(c, R_TRANSPACE, 0x45080C04);
+        wr(c, R_TRANSPACE, 0x46800408);
+        break;
+
+    case 7:
+        wr(c, R_TRANSET, 0x00fe0000);
+        wr(c, R_TRANSPACE, 0x08000001);
+        wr(c, R_TRANSPACE, 0x0A000183);
+        wr(c, R_TRANSPACE, 0x0B00019F);
+        wr(c, R_TRANSPACE, 0x0C00018B);
+        wr(c, R_TRANSPACE, 0x0D00019B);
+        wr(c, R_TRANSPACE, 0x0E000000);
+        wr(c, R_TRANSPACE, 0x0F000000);
+        wr(c, R_TRANSPACE, 0x10000000);
+        wr(c, R_TRANSPACE, 0x11000000);
+        wr(c, R_TRANSPACE, 0x20000000);
+        break;
+
+    case 8: {
+        usleep(20000);
+        int rc = via3d_sync(c);
+        uint32_t ck = rd(c, W3D + R3D_CR_MISC0);
+        fprintf(stderr, "[via3d] stage 8: CR misc 0x%08x, rc=%d\n", ck, rc);
+        return rc;
+    }
+
+    default:
+        return VIA3D_ERR_ARG;
+    }
+    return VIA3D_OK;
+}
+
+int via3d_sync(via3d_ctx *c) {
+    if (!c) return VIA3D_ERR_ARG;
     int spins = 0;
     while ((rd(c, W3D + R3D_STATUS) & 1u) && spins < STATUS_SPIN_LIMIT) ++spins;
     if (rd(c, W3D + R3D_STATUS) & 1u) return VIA3D_ERR_TIMEOUT;

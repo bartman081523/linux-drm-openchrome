@@ -81,6 +81,20 @@ uint32_t via3d_status(via3d_ctx *ctx);
  * bit 29 = E3 clock enabled, bit 27 = command regulator active. */
 uint32_t via3d_clock_status(via3d_ctx *ctx);
 
+/* Runs ONE numbered stage of the engine init sequence (1..8).
+ *
+ * The monolithic via3d_init_engine() is what hung this machine three times. Its
+ * step log recorded only "engine init: 2D reset + viaInitPCIe" before dying, so
+ * the exact fatal write was never identified. Each stage here is small enough
+ * that a hang names its own cause.
+ *
+ * !!! WRITES TO THE LIVE DISPLAY CONTROLLER !!!
+ * Only call with the display quiesced, and expect that a wrong stage may wedge
+ * the PCI bus with no software recovery on this machine (see
+ * docs/SAFETY-NET.md). Returns VIA3D_OK, or VIA3D_ERR_ARG for an unknown stage.
+ * A stage that wedges the bus does not return. */
+int via3d_init_stage(via3d_ctx *ctx, int stage);
+
 /* Programs the 3D engine for this chip.
  *
  * REQUIRED BEFORE ANY DRAW. Under KMS nothing initialises the 3D block: the

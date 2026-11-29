@@ -149,7 +149,9 @@ static uint16_t pci_read16(const char *dir, int off) {
 }
 
 static uint64_t pci_bar(const char *dir, int index) {
-    char path[640];
+    /* Room for dir plus the longest suffix appended below ("/resource").
+     * Sized from the parameter so the compiler can prove no truncation. */
+    char path[640 + 16];
     snprintf(path, sizeof(path), "%s/resource", dir);
     FILE *f = fopen(path, "r");
     if (!f) return 0;
@@ -197,18 +199,18 @@ static void wait_room(via3d_ctx *c) {
     while ((rd(c, R_STATUS) & STATUS_BUSY) && spins < STATUS_SPIN_LIMIT) ++spins;
 }
 
-/* header 1: a direct register write.
+/* header 1: a direct register write, NOT a TRANSET command.
  *
  * In via_exa.c:viaFlushPCI() the header-1 branch does exactly this:
  *   offset = (*bp++ & 0x0FFFFFFF) << 2;
  *   value  = *bp++;
  *   VIASETREG(offset, value);
- * i.e. the word pair is decoded into a plain register write, NOT queued on
- * TRANSET. HALCYON_HEADER1 is only the marker that the decoder consumes. */
-static void emit_h1(via3d_ctx *c, uint32_t offset, uint32_t value) {
-    (void)0;
-    wr(c, offset, value);
-}
+ * i.e. the word pair is decoded into a plain register write on the MMIO window.
+ * HALCYON_HEADER1 is only the marker that the decoder consumes, never a value
+ * that reaches hardware. There is deliberately no helper for it here: a direct
+ * register write is just wr(c, offset, value), and wrapping that in a second
+ * name implied the header marker had to be sent, which it must not be.
+ */
 
 /* header 2: open a parameter block.
  *
@@ -341,7 +343,6 @@ void via3d_write_trans(via3d_ctx *c, uint32_t transet, uint32_t transpce) {
 int via3d_init_engine(via3d_ctx *c) {
     if (!c) return VIA3D_ERR_ARG;
     uint32_t before = rd(c, W3D + R3D_CR_MISC0);
-    int i;
 
     /*
      * DELIBERATELY NOT REPLAYED: viaInitPCIe() from via_ums.c:400.
@@ -581,9 +582,30 @@ int via3d_solid_rect(via3d_ctx *c, uint32_t vram_offset, uint32_t pitch,
     emit_sub(c, HC_SubA_HROP, HC_HROP_P | ((planeMask >> 24) & 0xFFu));
     emit_sub(c, HC_SubA_HFBBMSKL, planeMask & 0x00FFFFFFu);
     emit_sub(c, HC_SubA_HSolidCL, colour & 0x00FFFFFFu);
-    emit_sub(c, HC_SubA_HPixGC, ((colour & 0xFF000000u) >> 16) | 0xFFu);
+    /* HC_SubA_HPixGC: solid alpha in bits 7:0. The DDX writes
+     *
+     *   ((solidColor & 0xFF000000) >> 16) | (0 << 23) | (solidAlpha & 0xFF)
+     *
+     * and passes solidColor as a 24-bit value with alpha separately, so its first
+     * term is always zero and the register reduces to the alpha byte.
+     *
+     * Honest note on the whole function: the DDX has no untextured 3D solid fill
+     * to copy from. viaExaSolid_H2() drives the 2D engine, and every 3D path the
+     * DDX takes carries at least one texture. What follows is therefore the
+     * composite path's register set with texture and blend bits cleared - the
+     * closest defensible extrapolation, not a copied sequence. If the primitive
+     * is still rejected, the missing piece lies somewhere the DDX never goes
+     * rather than in a word that differs from a reference. */
+    emit_sub(c, HC_SubA_HPixGC, (colour >> 24) & 0xFFu);
 
-    /* --- enables: write colour and alpha, no texture, no blend --- */
+    /* --- enables: write colour and alpha, no texture, no blend ---
+     * HC_HenCW (write colour) and HC_HenAW (write alpha). blend and texture stay
+     * clear because this is an untextured opaque primitive. Worth flagging for
+     * whoever picks this up next: the DDX has no equivalent, because it never
+     * draws an untextured 3D solid - every 3D path it takes carries a texture,
+     * and setFlags() there is only ever called with numTextures >= 1. So these
+     * two bits are reasoned, not copied, and are the first thing to vary if the
+     * primitive keeps being rejected. */
     emit_h2_open(c, HC_ParaType_NotTex);
     emit_sub(c, HC_SubA_HEnable, HC_HenCW_MASK | HC_HenAW_MASK);
 

@@ -46,8 +46,19 @@ static char g_step[128];
 
 /* Every risky step goes through here: write to the log, flush, and only then
  * touch hardware. If the machine hangs, the log ends at the exact step that
- * caused it, which is the only forensic evidence available without a serial
- * console. */
+ * caused it.
+ *
+ * Three sinks, because they fail differently:
+ *   stdout        - the operator sees it live
+ *   g_log + fsync - survives a hard reset, readable after a power cycle
+ *   /dev/kmsg     - becomes a printk, and netconsole forwards it over UDP from
+ *                   inside printk through netpoll. That is the only sink that
+ *                   reaches another machine while this one is wedged, so it is
+ *                   the one that says *which* register killed the bus.
+ *
+ * The kmsg write must complete before the caller touches hardware, otherwise
+ * the last line on the collector is the step before the fatal one and the
+ * evidence is off by one. */
 static void step(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -59,6 +70,19 @@ static void step(const char *fmt, ...) {
         fprintf(g_log, "[step] %s\n", g_step);
         fflush(g_log);
         fsync(fileno(g_log));
+    }
+    /* KERN_ERR so it passes any sane console_loglevel. Writing /dev/kmsg is a
+     * single printk: it returns only once the console drivers, netconsole
+     * included, have had their turn. */
+    int kfd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+    if (kfd >= 0) {
+        char line[192];
+        int n = snprintf(line, sizeof(line), "<3>[via3d] %s\n", g_step);
+        if (n > 0) {
+            ssize_t ignored = write(kfd, line, (size_t)n);
+            (void)ignored;
+        }
+        close(kfd);
     }
 }
 static void check(int cond, const char *name, const char *detail) {

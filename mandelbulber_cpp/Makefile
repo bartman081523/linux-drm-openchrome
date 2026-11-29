@@ -1,6 +1,29 @@
 CXX := g++
 CXXFLAGS := -std=c++20 -O3 -march=native -fno-math-errno -ffp-contract=fast -Wall -Wextra -Wpedantic
 
+# -funsafe-math-optimizations is deliberately SEPARATE from CXXFLAGS, because it
+# is only safe for the renderer and only after it was checked on this machine:
+#
+#   speed, 384x240, 20 frames, alternating runs
+#     stock  3.14 / 3.09 fps      fast  3.25 / 3.31 fps     (+5%)
+#   still, 512x320, spp 4
+#     stock  5.23 s               fast  4.84 s              (+7.5%)
+#   image
+#     137 of 163840 pixels differ (0.08%), mean |delta| 0.0026/255,
+#     max 19/255 on a single pixel. No visible change.
+#   sound
+#     synth_probe identical to four decimals on every band - peak 0.7211,
+#     rms 0.1399, kickMax 0.8200, bass and high ranges equal.
+#
+#   The reason it is safe here at all: neither mb_soft.cpp nor math3d.hpp
+#   contains a single isnan/isfinite/isinf test, so nothing depends on the
+#   NaN and signed-zero semantics that this flag relaxes.
+#
+# It must NOT be applied to the shader build: the GLSL path is dead on this
+# machine (GLEW missing) but on machines where it works, nothing here has
+# verified what these flags do to the GL driver's own arithmetic.
+FASTFLAGS := -funsafe-math-optimizations -fno-signed-zeros -fno-trapping-math
+
 # Two renderers, two very different dependency sets.
 #
 #   mb_soft   CPU raymarcher into an X11 MIT-SHM image. Needs no GL at all.
@@ -23,7 +46,7 @@ PULSE_LIBS   := $(shell pkg-config --libs libpulse-simple 2>/dev/null || echo -l
 all: mb_soft
 
 mb_soft: mb_soft.cpp synth.hpp math3d.hpp
-	$(CXX) $(CXXFLAGS) $(PULSE_CFLAGS) mb_soft.cpp -o $@ \
+	$(CXX) $(CXXFLAGS) $(FASTFLAGS) $(PULSE_CFLAGS) mb_soft.cpp -o $@ \
 		-lX11 -lXext $(PULSE_LIBS) -lpthread -lm
 
 mb_exp1: main.cpp exp1_shaders.hpp exp2_shaders.hpp exp3_shaders.hpp exp4_shaders.hpp math3d.hpp synth.hpp

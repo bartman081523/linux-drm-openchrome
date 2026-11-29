@@ -778,6 +778,10 @@ int main(int argc, char **argv) {
     bool audioOn = true;
     std::string audioLogPath;   /* --audio-log FILE: append audio telemetry */
     double orbitSpeed = 0.035;
+    /* -1 means "not given on the command line", so the still path keeps its
+     * reference defaults and only an explicit request overrides them. */
+    int optIters = -1;
+    int optSteps = -1;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -794,6 +798,16 @@ int main(int argc, char **argv) {
         else if (a == "--no-audio") audioOn = false;
         else if (a == "--mute") startMuted = true;
         else if (a == "--audio-log" && i + 1 < argc) audioLogPath = argv[++i];
+        /* Live quality knobs. Exposed because the cost of the live pass has to
+         * be measured against the image it produces, not guessed: the question
+         * "do 64 march steps buy anything over 32" can only be answered by
+         * rendering both and comparing, and the answer decides whether the
+         * saved time is spent on resolution instead.
+         *
+         * Stored in locals because liveQ is built further down, after this
+         * loop - referring to it here does not compile. */
+        else if (a == "--iters" && i + 1 < argc) optIters = std::clamp(std::atoi(argv[++i]), 1, 12);
+        else if (a == "--steps" && i + 1 < argc) optSteps = std::clamp(std::atoi(argv[++i]), 8, 400);
         else if (a == "--help") {
             std::printf("usage: mb_soft [--exp 1..3] [--width N] [--height N] [--spp N]\n"
                         "               [--threads N] [--render-still out.ppm] [--bench N]\n"
@@ -829,6 +843,15 @@ int main(int argc, char **argv) {
     hqQ.refine = true;
     hqQ.shadowSteps = 28;
     hqQ.aoSteps = 5;
+
+    /* An explicit CLI override applies to BOTH passes.
+     *
+     * That is what makes the A/B honest: `--render-still --iters 5` and
+     * `--render-still --iters 10` then differ in exactly one number and produce
+     * comparable images, so the cost of the iteration cap can be set against
+     * the picture it buys instead of being argued about. */
+    if (optIters > 0) { liveQ.iters = optIters; hqQ.iters = optIters; }
+    if (optSteps > 0) { liveQ.maxSteps = optSteps; hqQ.maxSteps = optSteps; }
 
     // Offline still: works with no X server at all, so it verifies over SSH.
     if (!stillPath.empty()) {
@@ -1159,6 +1182,10 @@ int main(int argc, char **argv) {
     double lastHqTime = -1e9;
     int accumSpp = 0;
     double emaMs = 40.0;
+    /* Split of the last frame, for the telemetry row and for deciding where a
+     * quality budget is actually spent. */
+    double msRender = 0.0;
+    double msPresent = 0.0;
 
     double baseTime = nowSec();
     double prev = baseTime;
@@ -1226,10 +1253,21 @@ int main(int argc, char **argv) {
             rh &= ~1;
             ensureTarget(rw, rh);
             Camera cam = makeCamera(sc.exp, orbitU);
+            /* Split the frame time. Without this, "how fast is it" is one number
+             * and the question "is the upscale worth optimising" cannot be
+             * answered: present() touches every WINDOW pixel (504k at 900x560)
+             * while the renderer only touches rw*rh (85k at scale 0.41). If
+             * present is a large share, resolution is being spent on scaling
+             * rather than on the fractal. */
+            const double tRender = nowSec();
             renderPass(sc, cam, tgt, 0, rw, rh, liveQ, threads);
+            const double tPresent = nowSec();
             present();
+            const double tDone = nowSec();
+            msRender = (tPresent - tRender) * 1000.0;
+            msPresent = (tDone - tPresent) * 1000.0;
             accumSpp = 1;
-            double ms = (nowSec() - frameStart) * 1000.0;
+            double ms = (tDone - frameStart) * 1000.0;
             emaMs = emaMs * 0.85 + ms * 0.15;
             /* Adaptive scaler. The floor is deliberately not tiny: a 90x56
              * render upscaled to 900x560 is unreadable. 0.26 keeps the image
@@ -1341,9 +1379,9 @@ int main(int argc, char **argv) {
                      * version of the check demanded 0.95 from a number that
                      * could never reach it. */
                     const float kPeak = kickPeak.exchange(0.0f, std::memory_order_relaxed);
-                    std::fprintf(af, "%.3f %.4f %.4f %.4f %.4f %.4f %d %d %.3f %.2f %.1f %.4f\n",
+                    std::fprintf(af, "%.3f %.4f %.4f %.4f %.4f %.4f %d %d %.3f %.2f %.1f %.4f %.1f %.1f\n",
                                  now, snapRms, snapKick, d.exposure, snapBass, snapHigh,
-                                 tgt.w, tgt.h, dynScale, fps, emaMs, kPeak);
+                                 tgt.w, tgt.h, dynScale, fps, emaMs, kPeak, msRender, msPresent);
                     std::fclose(af);
                 }
             }

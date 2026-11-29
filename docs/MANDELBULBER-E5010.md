@@ -1,5 +1,25 @@
 # Mandelbulber on e5010 — what the hardware actually costs
 
+## Total gain, one A/B against the pre-SIMD source
+
+Both sources compiled on the target with identical flags, alternating rounds:
+
+| | baseline (pre-SIMD) | current | gain |
+|---|---|---|---|
+| 384×240, 16 frames | 1.28 fps (all: 1.31, 1.29, 1.30, 1.28) | 2.79 fps (all: 3.25, 3.32, 2.79, 3.07) | **2.18×** |
+| 900×560, 2 frames | 0.18 fps (all: 0.18, 0.18, 0.20) | 0.51 fps (all: 0.52, 0.51, 0.55) | **2.83×** |
+
+Two independent causes, each measured separately before being combined:
+
+| change | measured alone | why it is not a quality trade |
+|---|---|---|
+| 4-wide SSE march | 2.15× (kernel ns/point) | 99.03 % of samples agree to ≤1e-6 with a no-fast-math scalar baseline; full-frame delta 164/163840 px, mean 0.001/255 |
+| 6 → 4 normal samples | +12 % (384×240), +43 % (900×560) | byte-identical images: the two duplicated calls were the same deterministic function at the same point |
+
+The renderer also stopped wasting resolution: internal render size at the 900×560
+window went from 346×216 to 598×372 at the same frame budget.
+
+
 Measured on the target machine, not estimated. Every number below came from a
 run on the device; the ones that turned out wrong are kept and corrected rather
 than deleted, because a number that was wrong once is the cheapest warning

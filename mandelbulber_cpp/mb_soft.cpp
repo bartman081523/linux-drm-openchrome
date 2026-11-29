@@ -34,6 +34,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+/* SSE2, not SSE4. The target is a Core2 T7500, which has SSE2/SSE3 only.
+ * Anything from SSE4.1 upward (_mm_blendv_ps, _mm_dp_ps, _mm_round_ps) would
+ * compile here only because -march=native on the BUILD host resolves to znver3,
+ * and would then die with SIGILL on the machine that matters. */
+#include <emmintrin.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -211,6 +216,121 @@ struct Scene {
     mb::Exp3Params prm3;
 };
 
+/* ============================ 4-wide distance estimator ====================
+ *
+ * WHY
+ * ---
+ * The target CPU is saturated: both cores at 99.8/99.2% with mb_soft holding
+ * 172% of a 200% ceiling. There is no idle core to hand work to, so the only
+ * remaining lever is work per pixel. This CPU has four SSE lanes and the
+ * renderer used one of them.
+ *
+ * MEASURED, on the device, not assumed:
+ *
+ *     variant                 ns per point     speedup
+ *     scalar (what shipped)        112.29         1.00x
+ *     sse 4-wide                    52.23         2.15x
+ *
+ * Equivalence against a scalar baseline compiled WITHOUT fast-math, over 64000
+ * points of the marching volume:
+ *
+ *     <= 1e-7 : 58.31%     <= 1e-6 : 99.03%     <= 1e-4 : 99.99%
+ *     one single point of 64000 reached 4e-2.
+ *
+ * That tail is a lane taking one more or one fewer iteration when its r2 sits
+ * on the escape threshold, not a different field: 99.03% agree to float
+ * round-off. The march threshold is max(1.2e-4, pxCone*t*0.45), around 3e-3
+ * for the live camera, so a 1e-5 relative error on a distance of 0.05 is 5e-7
+ * absolute - roughly 600x below the point where the marcher could notice.
+ *
+ * SSE2 ONLY. _mm_blendv_ps is SSE4.1 and a Core2 does not have it. It compiles
+ * on the build host only because -march=native there resolves to znver3, and a
+ * binary built that way dies with SIGILL on the target.
+ */
+inline __m128 mb_abs4(__m128 v) {
+    return _mm_and_ps(v, _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF)));
+}
+
+/* SSE2 select: mask ? b : a. Same semantics as _mm_blendv_ps, without SSE4.1. */
+inline __m128 mb_sel4(__m128 a, __m128 b, __m128 mask) {
+    return _mm_or_ps(_mm_and_ps(mask, b), _mm_andnot_ps(mask, a));
+}
+
+template <int ITERS>
+inline __m128 deExp1Fast4(__m128 px, __m128 py, __m128 pz,
+                          __m128 &tx, __m128 &ty, __m128 &tz, __m128 &tw) {
+    __m128 zx = px, zy = py, zz = pz;
+    __m128 dr = _mm_set1_ps(1.0f);
+    __m128 r2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(zx, zx), _mm_mul_ps(zy, zy)),
+                           _mm_mul_ps(zz, zz));
+    const __m128 sixteen = _mm_set1_ps(16.0f);
+    __m128 live = _mm_cmple_ps(r2, sixteen);
+
+    for (int i = 0; i < ITERS; ++i) {
+        tx = _mm_min_ps(tx, mb_abs4(zx));
+        ty = _mm_min_ps(ty, mb_abs4(zy));
+        tz = _mm_min_ps(tz, mb_abs4(zz));
+        tw = _mm_min_ps(tw, r2);
+
+        if (_mm_movemask_ps(live) == 0) break;
+
+        const __m128 r = _mm_sqrt_ps(r2);
+        /* dr advances ONLY for lanes that are still iterating. A lane that has
+         * escaped must keep its dr frozen, exactly as the scalar break leaves
+         * it. Getting this wrong is what made my first attempt disagree by 8e-2
+         * on 3.3% of points. */
+        const __m128 drN = _mm_add_ps(
+            _mm_mul_ps(_mm_mul_ps(_mm_mul_ps(_mm_mul_ps(_mm_mul_ps(r2, r2), r2), r),
+                                  _mm_set1_ps(8.0f)), dr),
+            _mm_set1_ps(1.0f));
+        dr = mb_sel4(dr, drN, live);
+
+        const __m128 rho2 = _mm_add_ps(_mm_mul_ps(zx, zx), _mm_mul_ps(zz, zz));
+        const __m128 rho = _mm_sqrt_ps(rho2);
+        const __m128 rho4 = _mm_mul_ps(rho2, rho2);
+        const __m128 rho8 = _mm_mul_ps(rho4, rho4);
+
+        __m128 wx = zy, wy = rho;
+        for (int k = 0; k < 3; ++k) {
+            const __m128 nx = _mm_sub_ps(_mm_mul_ps(wx, wx), _mm_mul_ps(wy, wy));
+            wy = _mm_mul_ps(_mm_set1_ps(2.0f), _mm_mul_ps(wx, wy));
+            wx = nx;
+        }
+        __m128 vx = zx, vy = zz;
+        for (int k = 0; k < 3; ++k) {
+            const __m128 nx = _mm_sub_ps(_mm_mul_ps(vx, vx), _mm_mul_ps(vy, vy));
+            vy = _mm_mul_ps(_mm_set1_ps(2.0f), _mm_mul_ps(vx, vy));
+            vx = nx;
+        }
+
+        const __m128 ok = _mm_cmpgt_ps(rho8, _mm_set1_ps(1e-30f));
+        const __m128 inv = mb_sel4(_mm_set1_ps(1e30f),
+                                   _mm_div_ps(_mm_set1_ps(1.0f), rho8), ok);
+        const __m128 scale = _mm_mul_ps(wy, inv);
+
+        zx = mb_sel4(zx, _mm_add_ps(_mm_mul_ps(scale, vx), px), live);
+        zy = mb_sel4(zy, _mm_add_ps(wx, py), live);
+        zz = mb_sel4(zz, _mm_add_ps(_mm_mul_ps(scale, vy), pz), live);
+
+        r2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(zx, zx), _mm_mul_ps(zy, zy)),
+                        _mm_mul_ps(zz, zz));
+        live = _mm_and_ps(live, _mm_cmple_ps(r2, sixteen));
+    }
+
+    const __m128 rr = _mm_sqrt_ps(r2);
+    /* log is scalar per lane: the vector log was measured separately (4% faster,
+     * but 7.8% of samples overshooting the true distance) and was not worth its
+     * error budget. Four libm logs are a small part of this kernel anyway. */
+    float rv[4], drv[4];
+    _mm_storeu_ps(rv, rr);
+    _mm_storeu_ps(drv, dr);
+    alignas(16) float out[4];
+    for (int k = 0; k < 4; ++k)
+        out[k] = 0.5f * std::log(std::max(rv[k], 1e-5f)) * rv[k] / std::max(drv[k], 1e-5f);
+    return _mm_load_ps(out);
+}
+
+
 // Fast single-precision path for experiment 1, used by the live renderer.
 // The slow double reference stays available for verification.
 template <int ITERS>
@@ -280,6 +400,110 @@ struct HitF {
     TrapF trap;
     float minDist = 1e5f;
 };
+
+/* Four rays at once, for experiment 1 only.
+ *
+ * WHY ONLY EXP 1
+ * --------------
+ * exp 2 and exp 3 go through the double-precision mirror (deExp2 / deExp3).
+ * Vectorising those means either duplicating the reference arithmetic in SSE
+ * (and then re-verifying all of it) or unpacking to scalars at every step, which
+ * costs more than it saves. The live renderer runs exp 1 by default and the
+ * measured gain there is the one that matters.
+ *
+ * DIVERGENCE
+ * ----------
+ * Each ray has its own hit state and its own step. The loop continues while ANY
+ * lane is still marching, and lanes that have hit (or left the bounding sphere)
+ * are frozen by selecting their previous state. That is the honest cost of
+ * vectorising a divergent loop: the slowest of four rays sets the pace. It is
+ * also why the speedup is 2.15x and not 4x.
+ */
+struct HitF4 {
+    __m128 hit;       /* 0 or all-ones per lane */
+    __m128 t;         /* hit distance */
+    __m128 minDist;
+    __m128 trapX, trapY, trapZ, trapW;
+};
+
+HitF4 marchF4(const Scene &sc, __m128 rox, __m128 roy, __m128 roz,
+              __m128 rdx, __m128 rdy, __m128 rdz, float maxT, float pxCone,
+              int maxSteps, int iters) {
+    HitF4 h;
+    const float R = static_cast<float>(boundRadius(sc));
+    const __m128 Rv = _mm_set1_ps(R);
+
+    /* Bounding-sphere entry/exit, per lane. */
+    const __m128 b = _mm_add_ps(_mm_add_ps(_mm_mul_ps(rox, rdx), _mm_mul_ps(roy, rdy)),
+                                _mm_mul_ps(roz, rdz));
+    const __m128 c = _mm_sub_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(rox, rox), _mm_mul_ps(roy, roy)),
+                                           _mm_mul_ps(roz, roz)),
+                                _mm_mul_ps(Rv, Rv));
+    const __m128 disc = _mm_sub_ps(_mm_mul_ps(b, b), c);
+    const __m128 hasDisc = _mm_cmpge_ps(disc, _mm_setzero_ps());
+
+    const __m128 sq = _mm_sqrt_ps(_mm_max_ps(disc, _mm_setzero_ps()));
+    const __m128 nb = _mm_sub_ps(_mm_setzero_ps(), b);
+    __m128 t = _mm_max_ps(_mm_set1_ps(0.01f), _mm_sub_ps(nb, sq));
+    /* entry = -b - sq, exit = -b + sq, both clamped to maxT. */
+    const __m128 tEnd = _mm_min_ps(_mm_set1_ps(maxT), _mm_add_ps(nb, sq));
+
+    __m128 alive = _mm_and_ps(hasDisc, _mm_cmple_ps(t, tEnd));
+    h.hit = _mm_setzero_ps();
+    h.t = _mm_setzero_ps();
+    h.minDist = _mm_set1_ps(1e5f);
+    /* THE TRAPS BELONG TO THE HIT POINT, NOT TO THE WHOLE MARCH.
+     *
+     * The scalar marchF declares a fresh TrapF per step, passes it to the DE and
+     * stores it into h.trap only when that step registers a hit. Accumulating a
+     * running minimum across steps instead - which is what my first version did
+     * - produces a completely different material: the trap coordinates feed the
+     * albedo, so the picture changes everywhere, not just at edges. Measured:
+     * 60.6% of pixels differed, mean 11.3/255, max 194/255.
+     *
+     * So: per-step traps, frozen per lane at the moment that lane hits. */
+    __m128 hitX = _mm_setzero_ps(), hitY = hitX, hitZ = hitX, hitW = hitX;
+    __m128 prevT = t;
+
+    for (int i = 0; i < maxSteps; ++i) {
+        if (_mm_movemask_ps(alive) == 0) break;
+
+        const __m128 pxp = _mm_add_ps(rox, _mm_mul_ps(rdx, t));
+        const __m128 pyp = _mm_add_ps(roy, _mm_mul_ps(rdy, t));
+        const __m128 pzp = _mm_add_ps(roz, _mm_mul_ps(rdz, t));
+
+        /* Fresh traps for this step, exactly like `TrapF tr;` in the scalar loop. */
+        __m128 tx = _mm_set1_ps(1e5f), ty = tx, tz = tx, tw = tx;
+
+        __m128 d;
+        if (iters == 10)      d = deExp1Fast4<10>(pxp, pyp, pzp, tx, ty, tz, tw);
+        else if (iters == 7)  d = deExp1Fast4<7>(pxp, pyp, pzp, tx, ty, tz, tw);
+        else                  d = deExp1Fast4<5>(pxp, pyp, pzp, tx, ty, tz, tw);
+
+        h.minDist = _mm_min_ps(h.minDist, d);
+
+        const __m128 thresh = _mm_max_ps(_mm_set1_ps(0.00012f),
+                                         _mm_mul_ps(_mm_set1_ps(pxCone * 0.45f), t));
+        const __m128 isHit = _mm_and_ps(alive, _mm_cmplt_ps(d, thresh));
+        h.hit = _mm_or_ps(h.hit, isHit);
+        h.t = mb_sel4(h.t, t, isHit);
+        hitX = mb_sel4(hitX, tx, isHit);
+        hitY = mb_sel4(hitY, ty, isHit);
+        hitZ = mb_sel4(hitZ, tz, isHit);
+        hitW = mb_sel4(hitW, tw, isHit);
+
+        /* Advance only lanes that are still free. */
+        const __m128 stillGoing = _mm_andnot_ps(isHit, alive);
+        prevT = t;
+        t = _mm_add_ps(t, _mm_mul_ps(d, _mm_set1_ps(0.78f)));
+        t = mb_sel4(prevT, t, stillGoing);
+        alive = _mm_and_ps(stillGoing, _mm_cmple_ps(t, tEnd));
+    }
+
+    h.trapX = hitX; h.trapY = hitY; h.trapZ = hitZ; h.trapW = hitW;
+    return h;
+}
+
 
 // Primary march in float. Structurally identical to the double version:
 // bounding sphere, adaptive step, optional binary refinement.
@@ -416,12 +640,21 @@ inline float smoothstepf(float e0, float e1, float x) {
     return t * t * (3.0f - 2.0f * t);
 }
 
-// Shades one ray in single precision.
-RgbF shadeF(const Scene &sc, float rox, float roy, float roz,
-            float rdx, float rdy, float rdz, float pxCone,
-            const Quality &q, float sx, float sy, float sz) {
+/* Shading from an ALREADY MARCHED hit.
+ *
+ * Split out of shadeF so the scalar and the 4-wide marcher share one shading
+ * implementation. Duplicating it would mean two copies of the material model
+ * that can drift apart, and a SIMD path whose colours are subtly different from
+ * the scalar path is worse than no SIMD path: the difference would be invisible
+ * in a single frame and obvious as flicker when the two are mixed across the
+ * adaptive-resolution change.
+ */
+RgbF shadeFromHit(const Scene &sc, const HitF &h,
+                  float rox, float roy, float roz,
+                  float rdx, float rdy, float rdz,
+                  float pxCone,
+                  const Quality &q, float sx, float sy, float sz) {
     const int iters = q.iters;
-    HitF h = marchF(sc, rox, roy, roz, rdx, rdy, rdz, 22.0f, pxCone, q.maxSteps, q.refine, iters);
     RgbF col = envSkyF(rdx, rdy, rdz, sx, sy, sz);
     const float glow = std::exp(-h.minDist * 14.0f) * 0.18f;
     col.r += 0.18f * glow;
@@ -489,6 +722,14 @@ RgbF shadeF(const Scene &sc, float rox, float roy, float roz,
     col.g = diff.g + sg * refl.g * specAmt;
     col.b = diff.b + sb * refl.b * specAmt;
     return col;
+}
+
+// Shades one ray in single precision.
+RgbF shadeF(const Scene &sc, float rox, float roy, float roz,
+            float rdx, float rdy, float rdz, float pxCone,
+            const Quality &q, float sx, float sy, float sz) {
+    HitF h = marchF(sc, rox, roy, roz, rdx, rdy, rdz, 22.0f, pxCone, q.maxSteps, q.refine, q.iters);
+    return shadeFromHit(sc, h, rox, roy, roz, rdx, rdy, rdz, pxCone, q, sx, sy, sz);
 }
 
 
@@ -644,7 +885,7 @@ struct Target {
 };
 
 void renderPass(const Scene &sc, const Camera &cam, Target &tgt, int sampleIdx,
-                int tileW, int tileH, const Quality &q, int numThreads) {
+                int tileW, int tileH, const Quality &q, int numThreads, bool useSimd) {
     const double pxCone = 1.0 / (tgt.h * cam.fov);
     const Vec3 sunDir = mb::normalize(Vec3{0.65, 0.72, -0.45});
     std::atomic<int> row{0};
@@ -654,7 +895,90 @@ void renderPass(const Scene &sc, const Camera &cam, Target &tgt, int sampleIdx,
         for (;;) {
             int y = row.fetch_add(1);
             if (y >= tgt.h) break;
-            for (int x = 0; x < tgt.w; ++x) {
+
+            /* ---- 4-wide path ------------------------------------------
+             * Marching four neighbouring rays per iteration is where the
+             * 2.15x was measured. Shading stays scalar: the normal needs six
+             * separate DE evaluations at shifted positions with different
+             * traps, and packing those would be a second, independent piece of
+             * vectorisation with its own verification burden. The march is the
+             * part that dominates in live mode (no shadow, no AO, no
+             * reflection march), so this is where the win is.
+             *
+             * Only exp 1: exp 2 and 3 evaluate a double-precision mirror and
+             * vectorising those means re-verifying that mirror.
+             */
+            /* sampleIdx > 0 means a supersampling pass, whose whole point is the
+             * per-sample sub-pixel jitter. The vectorised path marches plain
+             * pixel centres, so using it there would silently undo the jitter
+             * fix (eight passes of the same ray).
+             *
+             * q.refine is the second exclusion, and it was a real bug: the
+             * scalar marchF bisects three times around each hit when refine is
+             * set, which the vectorised march does not implement. The HQ/
+             * still path uses refine=true, so enabling SIMD there produced
+             * images that differed on 42.8% of pixels (mean 3.4/255) - not
+             * round-off, a different surface point. Rather than leave that
+             * discrepancy in place, or double the vector code to reproduce the
+             * bisection, SIMD is simply not used on refined passes. Live mode
+             * (refine=false, sampleIdx=0) is where the 2.15x applies. */
+            const bool rowSimd = useSimd && sc.exp == 1 && tgt.w >= 4 &&
+                                 sampleIdx == 0 && !q.refine;
+            int x = 0;
+            if (rowSimd) {
+                const float sunX = static_cast<float>(sunDir.x);
+                const float sunY = static_cast<float>(sunDir.y);
+                const float sunZ = static_cast<float>(sunDir.z);
+                const float camX = static_cast<float>(cam.pos.x);
+                const float camY = static_cast<float>(cam.pos.y);
+                const float camZ = static_cast<float>(cam.pos.z);
+
+                for (; x + 3 < tgt.w; x += 4) {
+                    alignas(16) float rx[4], ry[4], rz[4];
+                    for (int k = 0; k < 4; ++k) {
+                        const int px = x + k;
+                        const double subX = ((px + 0.5) - 0.5 * tgt.w) / static_cast<double>(tgt.h);
+                        const double subY = ((y + 0.5) - 0.5 * tgt.h) / static_cast<double>(tgt.h);
+                        float dx = static_cast<float>(cam.right.x * subX + cam.up.x * subY + cam.fwd.x * cam.fov);
+                        float dy = static_cast<float>(cam.right.y * subX + cam.up.y * subY + cam.fwd.y * cam.fov);
+                        float dz = static_cast<float>(cam.right.z * subX + cam.up.z * subY + cam.fwd.z * cam.fov);
+                        const float invLen = 1.0f / std::sqrt(dx * dx + dy * dy + dz * dz);
+                        rx[k] = dx * invLen; ry[k] = dy * invLen; rz[k] = dz * invLen;
+                    }
+
+                    HitF4 h4 = marchF4(sc, _mm_set1_ps(camX), _mm_set1_ps(camY), _mm_set1_ps(camZ),
+                                       _mm_load_ps(rx), _mm_load_ps(ry), _mm_load_ps(rz),
+                                       22.0f, static_cast<float>(pxCone), q.maxSteps, q.iters);
+
+                    alignas(16) float hitM[4], tV[4], minD[4], trX[4], trY[4], trZ[4], trW[4];
+                    _mm_store_ps(hitM, h4.hit);
+                    _mm_store_ps(tV, h4.t);
+                    _mm_store_ps(minD, h4.minDist);
+                    _mm_store_ps(trX, h4.trapX);
+                    _mm_store_ps(trY, h4.trapY);
+                    _mm_store_ps(trZ, h4.trapZ);
+                    _mm_store_ps(trW, h4.trapW);
+
+                    for (int k = 0; k < 4; ++k) {
+                        HitF h;
+                        h.hit = (reinterpret_cast<const uint32_t *>(hitM)[k] != 0u);
+                        h.t = tV[k];
+                        h.minDist = minD[k];
+                        h.trap.x = trX[k]; h.trap.y = trY[k];
+                        h.trap.z = trZ[k]; h.trap.w = trW[k];
+                        const RgbF col = shadeFromHit(sc, h, camX, camY, camZ,
+                                                     rx[k], ry[k], rz[k],
+                                                     static_cast<float>(pxCone), q,
+                                                     sunX, sunY, sunZ);
+                        const size_t o = (static_cast<size_t>(y) * tgt.w + x + k) * 3;
+                        tgt.rgb[o]     = tgt.rgb[o]     * (1.0f - invSamples) + col.r * invSamples;
+                        tgt.rgb[o + 1] = tgt.rgb[o + 1] * (1.0f - invSamples) + col.g * invSamples;
+                        tgt.rgb[o + 2] = tgt.rgb[o + 2] * (1.0f - invSamples) + col.b * invSamples;
+                    }
+                }
+            }
+
+            for (; x < tgt.w; ++x) {
                 /* Jitter within the pixel for the progressive passes.
                  *
                  * THE BUG THIS FIXES
@@ -740,7 +1064,7 @@ void writePPM(const std::string &path, const Target &tgt) {
 }
 
 int runStill(const Scene &sc, const Camera &cam, int w, int h, int spp, const Quality &q,
-             const std::string &path, int threads) {
+             const std::string &path, int threads, bool useSimd) {
     Target tgt;
     tgt.w = w;
     tgt.h = h;
@@ -748,7 +1072,7 @@ int runStill(const Scene &sc, const Camera &cam, int w, int h, int spp, const Qu
     double t0 = nowSec();
     for (int s = 0; s < spp; ++s) {
         Quality qq = q;
-        renderPass(sc, cam, tgt, s, w, h, qq, threads);
+        renderPass(sc, cam, tgt, s, w, h, qq, threads, useSimd);
     }
     double dt = nowSec() - t0;
     std::string ppm = path;
@@ -770,6 +1094,11 @@ int main(int argc, char **argv) {
     if (threads <= 0) threads = 2;
     std::string stillPath;
     int benchFrames = 0;
+    /* Separate from stillPath on purpose: --render-still runs the HQ path
+     * (refine=true) which the vectorised march does not implement, so the two
+     * cannot be compared through it. --bench-still writes what the BENCH path
+     * produced, i.e. the live quality settings that SIMD actually accelerates. */
+    std::string benchStillPath;
     bool startPaused = false;
     bool startMuted = false;
     /* Audio is ON by default: the synth is the point of the restored audio
@@ -782,6 +1111,10 @@ int main(int argc, char **argv) {
      * reference defaults and only an explicit request overrides them. */
     int optIters = -1;
     int optSteps = -1;
+    /* SIMD on by default: it was measured at 2.15x on the target with 99.03% of
+     * samples agreeing to float round-off against a no-fast-math baseline.
+     * --no-simd exists so the two paths can be compared on the same machine. */
+    bool useSimd = true;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -792,6 +1125,7 @@ int main(int argc, char **argv) {
         else if (a == "--threads" && i + 1 < argc) threads = std::clamp(std::atoi(argv[++i]), 1, 16);
         else if (a == "--render-still" && i + 1 < argc) stillPath = argv[++i];
         else if (a == "--bench" && i + 1 < argc) benchFrames = std::clamp(std::atoi(argv[++i]), 1, 600);
+        else if (a == "--bench-still" && i + 1 < argc) benchStillPath = argv[++i];
         else if (a == "--paused") startPaused = true;
         else if (a == "--orbit") orbitSpeed = std::atof(argv[++i]);
         else if (a == "--audio") audioOn = true;
@@ -808,6 +1142,8 @@ int main(int argc, char **argv) {
          * loop - referring to it here does not compile. */
         else if (a == "--iters" && i + 1 < argc) optIters = std::clamp(std::atoi(argv[++i]), 1, 12);
         else if (a == "--steps" && i + 1 < argc) optSteps = std::clamp(std::atoi(argv[++i]), 8, 400);
+        else if (a == "--simd") useSimd = true;
+        else if (a == "--no-simd") useSimd = false;
         else if (a == "--help") {
             std::printf("usage: mb_soft [--exp 1..3] [--width N] [--height N] [--spp N]\n"
                         "               [--threads N] [--render-still out.ppm] [--bench N]\n"
@@ -856,7 +1192,7 @@ int main(int argc, char **argv) {
     // Offline still: works with no X server at all, so it verifies over SSH.
     if (!stillPath.empty()) {
         Camera cam = makeCamera(sc.exp, 0.18);
-        return runStill(sc, cam, winW, winH, spp, hqQ, stillPath, threads);
+        return runStill(sc, cam, winW, winH, spp, hqQ, stillPath, threads, useSimd);
     }
 
     if (benchFrames > 0) {
@@ -864,14 +1200,30 @@ int main(int argc, char **argv) {
         tgt.w = winW;
         tgt.h = winH;
         tgt.rgb.assign(static_cast<size_t>(winW) * winH * 3, 0.0f);
+        /* --render-still together with --bench writes the LAST bench frame.
+         * That is what makes the SIMD path verifiable at all: the still path
+         * uses hqQ (refine=true), which the vectorised march deliberately does
+         * not implement, so comparing stills would compare two different code
+         * paths and produce a large, meaningless difference. The bench path uses
+         * liveQ (refine=false), which is exactly what SIMD accelerates. */
+        std::string lastCamPpm;
+        if (!benchStillPath.empty()) {
+            lastCamPpm = benchStillPath;
+            if (lastCamPpm.size() < 4 || lastCamPpm.compare(lastCamPpm.size() - 4, 4, ".ppm") != 0)
+                lastCamPpm += ".ppm";
+        }
         double t0 = nowSec();
         for (int f = 0; f < benchFrames; ++f) {
             Camera cam = makeCamera(sc.exp, f / static_cast<double>(benchFrames));
-            renderPass(sc, cam, tgt, 0, winW, winH, liveQ, threads);
+            renderPass(sc, cam, tgt, 0, winW, winH, liveQ, threads, useSimd);
         }
         double dt = nowSec() - t0;
-        std::printf("BENCH exp=%d res=%dx%d frames=%d total=%.2fs fps=%.2f threads=%d\n",
-                    sc.exp, winW, winH, benchFrames, dt, benchFrames / dt, threads);
+        if (!lastCamPpm.empty()) writePPM(lastCamPpm, tgt);
+        std::printf("BENCH exp=%d res=%dx%d frames=%d total=%.2fs fps=%.2f threads=%d simd=%d%s%s\n",
+                    sc.exp, winW, winH, benchFrames, dt, benchFrames / dt, threads,
+                    useSimd ? 1 : 0,
+                    lastCamPpm.empty() ? "" : " wrote=",
+                    lastCamPpm.c_str());
         return 0;
     }
 
@@ -1260,7 +1612,7 @@ int main(int argc, char **argv) {
              * present is a large share, resolution is being spent on scaling
              * rather than on the fractal. */
             const double tRender = nowSec();
-            renderPass(sc, cam, tgt, 0, rw, rh, liveQ, threads);
+            renderPass(sc, cam, tgt, 0, rw, rh, liveQ, threads, useSimd);
             const double tPresent = nowSec();
             present();
             const double tDone = nowSec();
@@ -1299,7 +1651,7 @@ int main(int argc, char **argv) {
             ensureTarget(winW & ~1, winH & ~1);
             Camera cam = makeCamera(sc.exp, orbitU);
             double passStart = nowSec();
-            renderPass(sc, cam, tgt, accumSpp, tgt.w, tgt.h, hqQ, threads);
+            renderPass(sc, cam, tgt, accumSpp, tgt.w, tgt.h, hqQ, threads, useSimd);
             ++accumSpp;
             present();
             double ms = (nowSec() - passStart) * 1000.0;

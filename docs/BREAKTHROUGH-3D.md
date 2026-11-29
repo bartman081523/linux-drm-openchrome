@@ -93,25 +93,84 @@ dann auf Registerzugriffe nicht übertragen hatte.
 | Kommandoport `TRANSET` ist von Userspace nutzbar | Stufe 0, ein Schreibzugriff, kein Hänger |
 | Init-Sequenz ist vollständig und korrekt | Stufen 1–8 einzeln und zusammen, je RC=0 |
 | 3D-Fenster liegt bei `0x400`, nicht `0x800` | BAR-Scan: `0x400` 4/16 non-zero, `0x800` 0/16 |
-| Draw-Format ist falsch | Vertrag: Bit 5 BUSY nach dem Fire |
+| ~~Draw-Format ist falsch~~ **widerlegt** | `via3d_quad_verify`: 22/22 Wörter identisch mit `via3DEmitQuad` |
 | BUSY-Engine macht Folgeschritte tödlich | 2D-Test danach → Absturz |
+
+---
+
+## Korrektur: das Draw-Format ist NICHT die Ursache
+
+Die Zeile „Draw-Format ist falsch" stand hier, weil nach dem Fire Bit 5 (Vertex
+Prozessor) BUSY blieb. Der Schluss war voreilig — ich hatte den Vertex-Block nie
+Wort für Wort mit dem DDX verglichen, sondern nur gezählt.
+
+`hw/via3d_quad_verify.c` tut das jetzt, offline und ohne Gerätekontakt, gegen die
+aus `via_3d.c:via3DEmitQuad()` transkribierte Sollfolge:
+
+```
+recorded 88 words for one rect, rc=0, overflow=0
+
+PASS solid_rect returns OK                        rc=0, overflow=0
+PASS CmdVdata header present                      present
+PASS vertex block length                          22 words (DDX: 22)
+PASS every word matches the DDX                   0 of 22 differ, identical to via3DEmitQuad
+PASS vertex data reaches the port unmasked        0 vertex words lost their high byte
+PASS two identical fire words                     w[20]=0xee120300 w[21]=0xee120300
+PASS block is not over-fired                      0 extra fire words after the block
+
+TOTAL PASS=7 FAIL=0
+```
+
+Der Block, den die Hardware empfängt:
+
+```
+[ 0] SubA 0xEC  value 0x006800   (acmd: 0x6800)
+[ 1] SubA 0xEE  value 0x020000   (2 << 16)
+[ 2] vertex 0: (64, 48) w=0.05  bits 0x42800000 0x42400000 0x3d4ccccd
+[ 5] vertex 1: (264, 48)        bits 0x43840000 0x42400000 0x3d4ccccd
+[ 8] vertex 2: (64, 144)        bits 0x42800000 0x43100000 0x3d4ccccd
+[11] vertex 3: (64, 144)        bits 0x42800000 0x43100000 0x3d4ccccd
+[14] vertex 4: (264, 48)        bits 0x43840000 0x42400000 0x3d4ccccd
+[17] vertex 5: (264, 144)       bits 0x43840000 0x43100000 0x3d4ccccd
+[20] SubA 0xEE  value 0x120300   (fire)
+[21] SubA 0xEE  value 0x120300   (fire again)
+```
+
+Zwei Fehler, die dabei tatsächlich behoben wurden: der Block hatte vorher drei
+Vertices und **ein** Fire-Wort — halbes Quad, halbes Feuer. Beides ist jetzt
+richtig, und der Test hält es fest, damit es nicht zurückkommt.
+
+Was daraus folgt: der verbleibende `rc=-4` kommt **nicht** aus dem Vertex-Block.
+Er muss aus dem Zustand davor kommen. Und dafür gibt es keine Vorlage:
+
+> Der DDX hat **keinen** untexturierten 3D-Pfad. `viaExaSolid_H2()` fährt die
+> 2D-Engine, und jeder 3D-Aufruf im DDX (`via_exa.c:745`, `via_exa_h2.c:442/493`,
+> `via_exa_h6.c:455`) setzt `numTextures >= 1`. Eine texturlose 3D-Sequenz ist
+> auf diesem Chip also nicht belegt, nur erschlossen.
+
+Der nächste sinnvolle Versuch ist deshalb nicht „Vertex-Block nochmal ändern",
+sondern den DDX-eigenen Pfad fahren: eine **texturierte** 1×1-Blende durch
+`via3DEmitQuad` — die Sequenz, die nachweislich schon einmal gelaufen ist.
 
 ---
 
 ## Was der nächste Schritt verlangt
 
-Der Draw-Fehler ist nicht durch weiteres Raten zu finden. Zwei Wege:
+**Der Kanal steht jetzt.** `docs/NETCONSOLE.md`: Kernel-Konsole über UDP,
+verifiziert gegen einen echten Panic (33 Zeilen, kompletter Call Trace, über
+Netz übertragen bei totem Scheduler). Damit kostet ein Fehlversuch kein
+Rätselraten mehr.
 
-**A. Serielle Konsole (`/dev/ttyS0` liegt bereit).** Damit sehe ich den
-Kernel-Zustand im Moment des Klemmens, statt danach zu rätseln, und kann den
-Vertex-Block systematisch halbieren — halbe Wortzahl, ein Vertex, kein `fire`.
+> [!IMPORTANT]
+> Netconsole liefert die Zeilen **vor** dem Zugriff. Es liefert nicht die Zeile
+> im Zugriff: ein `readl()` auf einem toten Bus hält die CPU an, bevor `printk`
+> überhaupt läuft. Deshalb schreibt `hw/via3d_stage_test.c` jeden Stufennamen
+> mit `fsync` **vor** den riskanten Zugriff. Die letzte Zeile im Log ist dann
+> die Antwort.
 
 **B. Den DDX selbst benutzen.** `viaUMSAccelInit()` enthält VIA's getesteten
-3D-Pfad. Wenn ich den DDX im UMS-Modus starte, führt er seine eigene
-Draw-Sequenz aus. Läuft sie durch, ist die Hardware in Ordnung und nur mein
-Emitter falsch; hängt sie, ist die Sequenz selbst ungeeignet. Das ist ein
-einziger Versuch mit klarer Aussage — aber er braucht wieder einen Reboot im
-Fehlerfall.
+3D-Pfad. Läuft er durch, ist die Hardware in Ordnung und nur mein Emitter
+falsch; hängt er, ist die Sequenz selbst ungeeignet. Das ist ein einziger
+Versuch mit klarer Aussage — und mit stehender Netconsole kostet ein
+Fehlversuch nur einen Reboot.
 
-Ohne A ist jeder weitere Versuch ein Blindflug, der dich einen Netzschalter
-kostet. Mit A kostet ein Fehlversuch nur eine Zeile im Log.

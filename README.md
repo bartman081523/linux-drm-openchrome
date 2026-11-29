@@ -44,6 +44,7 @@ the DDX never needed to worry: it always calls
 | `kernel-patch/` | Out-of-tree `via.ko` with the TTM domain fix, built against the running kernel. |
 | `mandelbulber_cpp/` | The Mandelbulb renderer: original GLSL sources plus `mb_soft`, a CPU renderer with XShm presentation. |
 | `docs/` | VIA programming manuals (2D and 3D/Video). These are the authority for every register used. |
+| `deploy/` | Netconsole setup for both ends: the target's systemd unit and the collector service. See `docs/NETCONSOLE.md`. |
 
 ---
 
@@ -89,19 +90,39 @@ only DRI3. So this is a backport, not a switch.
 
 ### 4. The 2D engine does work — see above
 
-### 5. The 3D engine is not initialised
+### 5. The 3D engine can be initialised from userspace — the draw is still open
 
-Read-only survey of the register windows:
+Correction of what this section used to say. I had surveyed `BAR1+0x800`, found
+zeros, and concluded "3D engine not initialised / dead". The register window is
+at **`0x400`**, not `0x800` — `0x800` is the burst area. A read cannot tell
+"idle" from "absent" anyway; only a write plus an observable reaction can.
 
-```
-2D engine        00000000 00000300 00100018 ... (live, holds our test values)
-3D engine        00000000 00000000 00000000 ...
-Burst command    00000000 00000000 00000000 ...
-```
+Measured since then:
 
-Under KMS nothing programs the 3D block, and the manual states that 3D registers
-are reached through the burst-command/virtual-queue path (`0x43C`/`0x440`), not
-by direct writes the way the 2D block is.
+| Fact | Evidence |
+|---|---|
+| 3D window is `BAR1+0x400` | `via_bar_scan`: `0x400` 4/16 non-zero, `0x800` 0/16 |
+| `0x400` bit 0 = 3D busy, bit 1 = 2D, bit 4 = command regulator, bit 5 = vertex processor | `0x0f000000` all idle; `0x0f000021` 3D + vertex BUSY |
+| `TRANSET`/`TRANSPACE` are drivable from userspace | stage 0: a single `TRANSET` write, no hang, machine survives |
+| The full init sequence runs | stages 1–8, individually and together, each `rc=0` |
+| The hard hang was `0x41c`/`0x420` | removed; the complete sequence now runs without wedging the bus |
+| The emitted vertex block matches the DDX **exactly** | `via3d_quad_verify`: 22/22 words identical to `via3DEmitQuad`, 7/7 PASS |
+| The draw still times out | `rc=-4`, status `0x0f000021` |
+
+So the engine is reachable and programmable. What remains is the untextured
+solid draw, and the vertex block is no longer a suspect: it is byte-identical to
+the only sequence known to drive this chip. The open question is the state
+around it, because the DDX has **no untextured 3D path** to copy — every 3D call
+in the driver sets `numTextures >= 1`, and `viaExaSolid_H2()` uses the 2D engine.
+A textureless 3D fill is inferred on this hardware, not demonstrated.
+
+> [!WARNING]
+> The 3D engine is a hazard on this machine. Four hard hangs came from it. A
+> device reporting 3D BUSY is never touched again; the only clean recovery is a
+> reboot. Each risky step writes its name to disk **before** the access, and
+> netconsole (see `docs/NETCONSOLE.md`) carries the kernel's last words over UDP
+> when the scheduler is already gone.
+
 
 ### 6. The engine cannot present
 

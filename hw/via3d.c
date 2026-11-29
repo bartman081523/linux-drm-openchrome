@@ -618,20 +618,34 @@ int via3d_solid_rect(via3d_ctx *c, uint32_t vram_offset, uint32_t pitch,
      *
      * via_3d.c:via3DEmitQuad() opens this block as
      *     BEGIN_H2(HC_ParaType_CmdVdata, 22 + numTex * 6)
-     * and the 22 words are:
+     * and for numTex == 0 the 22 words are:
      *     SubA 0xEC (acmd)         1
      *     SubA 0xEE (2 << 16)      1
      *     six vertices x,y,w      18
-     *     SubA 0xEE fire           2
+     *     SubA 0xEE fire           2      <- TWICE, not once
      *
-     * An earlier version of this function sent THREE vertices and one fire.
-     * The engine had been told a quad-shaped block and received half of it, so
-     * it waited for the rest and never returned to idle. That is the mismatch
-     * behind the BUSY state (0x400 bits 0,4,5) observed after the hung runs.
+     * An earlier version sent THREE vertices and one fire word: half a quad and
+     * half a fire. Both are now fixed.
      *
-     * Correction of a claim I made in commit 363c2b1: I attributed the hang to
-     * the float emitter losing the low 8 bits. That was wrong - emit_float()
-     * calls emit_word(), which does NOT mask. The vertex count was the defect.
+     * STATUS OF THIS CODE — measured, and it corrects an earlier diagnosis
+     * ---------------------------------------------------------------------
+     * hw/via3d_quad_verify.c compares this block against the sequence
+     * transcribed from via3DEmitQuad, word by word, and passes 7/7:
+     *
+     *     PASS vertex block length                 22 words (DDX: 22)
+     *     PASS every word matches the DDX          0 of 22 differ
+     *     PASS vertex data reaches the port unmasked
+     *     PASS two identical fire words            w[20]=0xee120300 w[21]=0xee120300
+     *
+     * That matters because it REFUTES the previous explanation. I had written
+     * that the BUSY state (0x400 bits 0,4,5) after a draw was caused by the
+     * vertex block being the wrong shape. The block is now byte-identical to
+     * the only code known to drive this engine, so the shape is not the defect.
+     * The remaining rc=-4 has to come from elsewhere: the DDX never runs an
+     * untextured 3D path (every via_exa* 3D call sets numTextures >= 1), so the
+     * state I set up around this block has no working reference to compare to.
+     *
+     * Do not "fix" this block again without re-running via3d_quad_verify.
      */
     emit_h2_open(c, HC_ParaType_CmdVdata);
     emit_sub(c, 0x00ECu, (1u << 14) | (1u << 13) | (1u << 11));

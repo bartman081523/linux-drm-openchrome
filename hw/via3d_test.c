@@ -21,6 +21,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +41,26 @@ struct drm_via_gem_mmap { uint32_t handle; uint32_t pad; uint64_t offset; };
 #define IOCTL_MMAP  DRM_IOWR(DRM_COMMAND_BASE + DRM_VIA_GEM_MMAP,  struct drm_via_gem_mmap)
 
 static int g_pass, g_fail;
+static FILE *g_log;
+static char g_step[128];
+
+/* Every risky step goes through here: write to the log, flush, and only then
+ * touch hardware. If the machine hangs, the log ends at the exact step that
+ * caused it, which is the only forensic evidence available without a serial
+ * console. */
+static void step(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_step, sizeof(g_step), fmt, ap);
+    va_end(ap);
+    fprintf(stdout, "[step] %s\n", g_step);
+    fflush(stdout);
+    if (g_log) {
+        fprintf(g_log, "[step] %s\n", g_step);
+        fflush(g_log);
+        fsync(fileno(g_log));
+    }
+}
 static void check(int cond, const char *name, const char *detail) {
     if (cond) { printf("PASS %-32s %s\n", name, detail); ++g_pass; }
     else      { printf("FAIL %-32s %s\n", name, detail); ++g_fail; }
@@ -50,11 +71,21 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i)
         if (strcmp(argv[i], "--allow-engine-init") == 0) allowInit = 1;
 
+    /* Open the forensic log first: it must exist before anything risky. */
+    g_log = fopen("/var/log/via3d-steps.log", "w");
+    if (!g_log) g_log = fopen("/tmp/via3d-steps.log", "w");
+    if (g_log) {
+        fprintf(g_log, "via3d probe start\n");
+        fflush(g_log);
+        fsync(fileno(g_log));
+    }
+
     const int W = 320, H = 200;
     const uint32_t pitch = (uint32_t)W * 4u;
     const uint32_t colour = 0x00FF8020u;
 
     int err = 0;
+    step("open device");
     via3d_ctx *ctx = via3d_open(&err);
     if (!ctx) {
         printf("RESULT via3d_open failed (%d)\n", err);
@@ -63,29 +94,30 @@ int main(int argc, char **argv) {
     }
 
     printf("--- engine state before ---\n");
+    step("read status 0x400");
     uint32_t st = via3d_status(ctx);
+    step("read CR misc 0x430");
     uint32_t ck = via3d_clock_status(ctx);
-    printf("3D status (0x800) = 0x%08x  -> %s\n", st, (st & 1u) ? "BUSY" : "IDLE");
-    printf("3D CR misc (0x830) = 0x%08x\n", ck);
+    printf("engine status (0x400) = 0x%08x  -> 3D %s, 2D %s\n", st,
+           (st & 1u) ? "BUSY" : "IDLE", (st & 2u) ? "BUSY" : "IDLE");
+    printf("3D CR misc   (0x430) = 0x%08x\n", ck);
     printf("  Command Acceptable (bit27) : %s\n", (ck & (1u << 27)) ? "yes" : "no");
-    printf("  E3 clock read-back (bit29) : %s (register is RO; informative only)\n",
-           (ck & (1u << 29)) ? "1" : "0");
 
-    /* Dump the start of the 3D window so the register map can be confirmed
-     * against the manual instead of assumed. */
-    printf("\n--- 3D window dump (BAR1+0x800..0x840) ---\n");
+    /* Dump the 3D window so the register map is confirmed against the manual
+     * instead of assumed. 0x400-0x7FF is the 3D register space. */
+    printf("\n--- 3D window dump (BAR1+0x400..0x440) ---\n");
     for (int off = 0; off <= 0x40; off += 4)
-        printf("  0x%03x = 0x%08x%s\n", 0x800 + off, via3d_read32(ctx, (uint32_t)(0x800 + off)),
-               (off == 0x00) ? "   <- status/idle bit" :
+        printf("  0x%03x = 0x%08x%s\n", 0x400 + off, via3d_read32(ctx, (uint32_t)(0x400 + off)),
+               (off == 0x00) ? "   <- shared engine status" :
                (off == 0x30) ? "   <- CR misc status 0" : "");
 
     if (allowInit) {
         printf("\n--- programming the 3D engine (DDX UMS sequence) ---\n");
+        step("engine init: 2D reset + viaInitPCIe");
         int irc = via3d_init_engine(ctx);
         printf("init rc=%d\n", irc);
         uint32_t ck2 = via3d_clock_status(ctx);
-        printf("0x830 after init  = 0x%08x (E3 clock %s, CR %s)\n", ck2,
-               (ck2 & (1u << 29)) ? "ENABLED" : "gated",
+        printf("0x430 after init  = 0x%08x (CR %s)\n", ck2,
                (ck2 & (1u << 27)) ? "accepting" : "not accepting");
     } else {
         printf("\n--- engine NOT initialised ---\n");
@@ -127,7 +159,9 @@ int main(int argc, char **argv) {
     const int rx = 40, ry = 30, rw = 200, rh = 120;
 
     printf("\n--- drawing one solid rectangle ---\n");
+    step("draw rect via engine");
     int rc = via3d_solid_rect(ctx, (uint32_t)al.offset, pitch, rx, ry, rw, rh, colour);
+    step("draw returned rc=%d", rc);
     printf("submit rc=%d submits=%lu\n", rc, via3d_submits(ctx));
     __sync_synchronize();
 

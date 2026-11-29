@@ -40,7 +40,7 @@
  * relative to that window. An earlier version read offset 0x000 for the status,
  * which is the 2D GECMD register - that is why a "0x800 status" line printed
  * 0xff7fff76 (a stale 2D command) while the real 3D window read 0. */
-#define W3D 0x800
+#define W3D 0x400
 #define R3D_STATUS 0x000
 #define R3D_CR_MISC0 0x030
 

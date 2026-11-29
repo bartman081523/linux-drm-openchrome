@@ -1,0 +1,13 @@
+3625e18c99c99cba58dbce06e0f038d6264c981fb6814b830ebede3b12fa960f  e5010_bios_pm49fl004.bin
+8c9ea2c25e68afa4dd6b444a9e0b2df1  md5  e5010_bios_pm49fl004.bin
+524288  size  e5010_bios_pm49fl004.bin
+
+Read from: PMC Pm49FL004 (512 kB, LPC, FWH), mapped at 0xFFF80000
+Tool:      flashrom v1.8.0, -p internal:laptop=this_is_not_a_laptop
+Boot:      e5010 DEV entry (iomem=relaxed)
+Date:      2026-11-29 22:45 CET
+
+Verified three ways:
+  1. two independent flashrom reads, identical
+  2. third read at 22:46, identical
+  3. direct mmap of /dev/mem at 0xFFF80000, 512 KiB byte-identical

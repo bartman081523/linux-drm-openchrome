@@ -120,8 +120,43 @@ So there are **two independent blockers**, and neither is a permission bit:
 
 ---
 
-## 4. What a safe flash would require — none of it is in place
+## 3b. The decompression attempt, and why it failed
 
+`hw/fw_cartograph.c` locates the BCP containers, measures block entropy and tries
+LZSS on the compressed regions. Results on the real image:
+
+```
+BCP containers found:  07741d BCPSEGME   07758e BCPQKB   077660 BCPMPT
+entropy per 64 KiB:    0x010000-0x05FFFF = 8.00 bits/byte   (incompressible)
+                       0x060000 = 4.96, 0x070000 = 6.59     (the uncompressed tail)
+string probe, raw:     VGA absent, Display absent, Setup absent, LCD absent,
+                       CRT absent, LVDS absent, Boot absent, Logo absent
+                       only Phoenix (0x73939), VIA (0x73b3b), BIOS (0x797a8)
+```
+
+The LZSS sweeps report 25–37 % "printable" output. That number is not evidence of
+decompression — it is exactly what random bytes produce:
+
+```
+random data, 1 MiB:  37.13 % printable
+tool output, block 0x010000:  37 %
+```
+
+So the decoder produced noise, and any strings read out of it would have been
+invented. **Recorded as a negative result: the modules are not accessible with a
+plain LZSS pass.** Phoenix's own LZHUF variant needs the real container headers,
+which is what the REA parser (`/run/media/julian/ML6/rea/src/firmware/PhoenixBios.ts`)
+exists to read — and that parser has only been exercised on the ACPI/DSDT path,
+never on this image's BCP directory.
+
+Consequence for the question at hand: the display-initialisation code is not
+reachable for inspection at this level, so a "patch the display init" plan has
+nothing to patch yet. That is a statement about the tooling, not about the
+firmware.
+
+---
+
+## 4. What a safe flash would require — none of it is in place
 | requirement | state |
 |---|---|
 | A working flash tool | ✗ segfaults on this chip |

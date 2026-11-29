@@ -32,7 +32,12 @@ import sys
 import time
 
 CPUS = [f"/sys/devices/system/cpu/cpu{i}/cpufreq" for i in range(2)]
-BIN = os.path.expanduser("~/mandelbulber/src/mb_soft")
+# Absolute, not expanduser("~"): this script needs root for the sysfs writes, and
+# under sudo "~" resolves to /root, not to the user who owns the binary. The
+# first run failed on exactly that ("No such file or directory:
+# /root/mandelbulber/src/mb_soft") after having already touched the frequency
+# caps - which is why the try/finally below restores them unconditionally.
+BIN = "/home/julian/mandelbulber/src/mb_soft"
 
 
 def rd(p):

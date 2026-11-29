@@ -35,9 +35,14 @@
 #define R_TRANSPACE 0x440
 #define R_STATUS 0x400
 
-/* 3D window */
-#define R_3D_STATUS 0x000
-#define R_3D_CR_MISC0 0x030
+/* The 3D register window starts at BAR1+0x800 (manual, "Memory Mapped I/O
+ * Address Space Partition Table": 0x800-0xBFF = 3D engine). Offsets below are
+ * relative to that window. An earlier version read offset 0x000 for the status,
+ * which is the 2D GECMD register - that is why a "0x800 status" line printed
+ * 0xff7fff76 (a stale 2D command) while the real 3D window read 0. */
+#define W3D 0x800
+#define R3D_STATUS 0x000
+#define R3D_CR_MISC0 0x030
 
 /* Command header markers (via_3d_reg.h) */
 #define HALCYON_HEADER2 0xF210F110u
@@ -237,8 +242,15 @@ void via3d_close(via3d_ctx *c) {
     free(c);
 }
 
-uint32_t via3d_status(via3d_ctx *c) { return c ? rd(c, R_3D_STATUS) : 0xFFFFFFFFu; }
-uint32_t via3d_clock_status(via3d_ctx *c) { return c ? rd(c, 0x800 + R_3D_CR_MISC0) : 0; }
+/* The 3D engine's idle bit, per the HC3 manual: offset 0x00, bit 0,
+ * "3D Engine Status, 0: Idle, 1: Busy". Offset is inside the 3D window. */
+uint32_t via3d_status(via3d_ctx *c) { return c ? rd(c, W3D + R3D_STATUS) : 0xFFFFFFFFu; }
+
+/* CR Miscellaneous Status 0 (3D window + 0x30). Bit 27 is documented as
+ * "Command Acceptable"; bit 29 is "E3 Clock Enable" but the register is marked
+ * read-only there, so it cannot be set and must not be interpreted as a switch
+ * we forgot to flip. */
+uint32_t via3d_clock_status(via3d_ctx *c) { return c ? rd(c, W3D + R3D_CR_MISC0) : 0; }
 unsigned long via3d_submits(const via3d_ctx *c) { return c ? c->submits : 0; }
 
 uint32_t via3d_read32(via3d_ctx *c, uint32_t reg) {
@@ -278,7 +290,7 @@ void via3d_write_trans(via3d_ctx *c, uint32_t transet, uint32_t transpce) {
  */
 int via3d_init_engine(via3d_ctx *c) {
     if (!c) return VIA3D_ERR_ARG;
-    uint32_t before = rd(c, 0x800 + R_3D_CR_MISC0);
+    uint32_t before = rd(c, W3D + R3D_CR_MISC0);
     int i;
 
     /* --- 2D/3D shared reset: clear the parameter address space.
@@ -374,7 +386,7 @@ int via3d_init_engine(via3d_ctx *c) {
     usleep(20000);
     int rc = via3d_sync(c);
 
-    uint32_t after = rd(c, 0x800 + R_3D_CR_MISC0);
+    uint32_t after = rd(c, W3D + R3D_CR_MISC0);
     fprintf(stderr,
             "[via3d] init: 0x830 0x%08x -> 0x%08x (E3 clock %s, CR %s), rc=%d\n",
             before, after,
@@ -385,8 +397,8 @@ int via3d_init_engine(via3d_ctx *c) {
 
 int via3d_sync(via3d_ctx *c) {    if (!c) return VIA3D_ERR_ARG;
     int spins = 0;
-    while ((rd(c, R_3D_STATUS) & 1u) && spins < STATUS_SPIN_LIMIT) ++spins;
-    if (rd(c, R_3D_STATUS) & 1u) return VIA3D_ERR_TIMEOUT;
+    while ((rd(c, W3D + R3D_STATUS) & 1u) && spins < STATUS_SPIN_LIMIT) ++spins;
+    if (rd(c, W3D + R3D_STATUS) & 1u) return VIA3D_ERR_TIMEOUT;
     spins = 0;
     while ((rd(c, R_STATUS) & STATUS_BUSY) && spins < STATUS_SPIN_LIMIT) ++spins;
     return (rd(c, R_STATUS) & STATUS_BUSY) ? VIA3D_ERR_TIMEOUT : VIA3D_OK;

@@ -65,10 +65,11 @@ int main(int argc, char **argv) {
     printf("--- engine state before ---\n");
     uint32_t st = via3d_status(ctx);
     uint32_t ck = via3d_clock_status(ctx);
-    printf("0x800 status      = 0x%08x  (3D engine %s)\n", st, (st & 1u) ? "BUSY" : "IDLE");
-    printf("0x830 CR misc     = 0x%08x\n", ck);
-    printf("  E3 clock (bit29)  : %s\n", (ck & (1u << 29)) ? "ENABLED" : "gated");
-    printf("  CR_ACTIVE (bit27) : %s\n", (ck & (1u << 27)) ? "accepting" : "not accepting");
+    printf("3D status (0x800) = 0x%08x  -> %s\n", st, (st & 1u) ? "BUSY" : "IDLE");
+    printf("3D CR misc (0x830) = 0x%08x\n", ck);
+    printf("  Command Acceptable (bit27) : %s\n", (ck & (1u << 27)) ? "yes" : "no");
+    printf("  E3 clock read-back (bit29) : %s (register is RO; informative only)\n",
+           (ck & (1u << 29)) ? "1" : "0");
 
     /* Dump the start of the 3D window so the register map can be confirmed
      * against the manual instead of assumed. */

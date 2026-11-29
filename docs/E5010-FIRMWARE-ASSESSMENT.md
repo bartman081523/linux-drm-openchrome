@@ -63,9 +63,9 @@ login shell go out over `ttyS0`.
 ### 3.1 The package was broken
 
 ```
-installed: flashrom 1.8.0-2     -> needs symbol version OPENSSL_4.0.0
-installed: openssl 3.6.2-2      -> exports OPENSSL_3.x only
-"fix" in place: /usr/lib/libcrypto.so.4 -> libcrypto.so.3
+installed: flashrom 1.8.0-2     -> Depends On: libcrypto.so=4-64
+installed: openssl 3.6.2-2      -> provides OPENSSL_3.x / soname 3 only
+"fix" in place: /usr/lib/libcrypto.so.4 -> libcrypto.so.3   (2026-11-25 10:20)
 ```
 
 The symlink cannot work. Symbol **version nodes** live in the library's own
@@ -73,6 +73,21 @@ The symlink cannot work. Symbol **version nodes** live in the library's own
 `OPENSSL_4.0.0`, before `main()` runs. Consequence: **there has been no working
 flash tool on this machine at all** since the openssl upgrade. Every claim about
 "safe rollback with flashrom" was resting on a binary that could not start.
+
+The machine was left in a **partial-upgrade state**, and the hand-made symlink
+then became the blocker for repairing it. First attempt at the full upgrade:
+
+```
+error: failed to commit transaction (conflicting files)
+openssl: /usr/lib/libcrypto.so.4 exists in filesystem
+Errors occurred, no packages were upgraded.
+```
+
+All 2167 MiB had downloaded successfully; only the commit failed. `pacman -Qo`
+confirmed no package owned that file, it was moved aside to
+`/root/libcrypto.so.4.bogus-symlink-20261129-215243`, and the transaction then
+resolved cleanly. Note `--overwrite` would also have worked but would have
+taught pacman to tolerate exactly the class of unowned file that caused this.
 
 ### 3.2 Fix: flashrom 1.2 built from source
 
@@ -215,10 +230,20 @@ this machine.
 
 **Do not flash.** The measured state does not support it.
 
+The software prerequisite was repaired first: a full `pacman -Syu` (772 packages,
+net +327 MiB) brings `openssl 4.1.0` alongside the compat package `openssl-3
+3.5.9`, so the packaged `flashrom 1.8.0-2` gets the `libcrypto.so=4-64` it was
+built against. Before starting it, the boot path was pinned with
+`GRUB_TOP_LEVEL="/boot/vmlinuz-linux-drm-openchrome"` because the upgrade brings
+newer `linux618`/`linux70` images and `GRUB_DEFAULT="saved"` would otherwise let
+the `gnulinux-simple-<uuid>` id resolve to a kernel without the openchrome DRM
+driver. Verified after `grub-mkconfig`: simple id still points at the openchrome
+kernel, 25 menu entries, `boot_success=1`.
+
 If firmware work is wanted later, this is the order that keeps it reversible:
 
-1. Fix the flashrom segfault (handle the no-access case, then verify
-   `--flash-size` returns 512 KiB without crashing).
+1. Handle the no-access case in flashrom so `--flash-size` returns 512 KiB
+   instead of crashing when `mmap` is refused.
 2. Prove the serial console carries the **firmware POST screen**, not just the
    kernel. That is the only test standing between "recoverable" and "brick".
 3. Add `iomem=relaxed` as a *separate, reversible* boot entry — a GRUB fallback

@@ -1199,8 +1199,26 @@ int main(int argc, char **argv) {
              * 1.000 while rms moves, the coupling is dead; if it tracks rms,
              * it works, and no amount of orbit motion can fake that.
              */
-            const AudioDrive d = audioDrive(bandRms.load(std::memory_order_relaxed),
-                                            bandKick.load(std::memory_order_relaxed));
+            /* ONE SNAPSHOT, THEN DERIVE EVERYTHING FROM IT
+             * -------------------------------------------
+             * These were read twice: once to compute d, then again to print.
+             * Between the two the audio thread updates the atomics, so a line
+             * could report rms from one instant and exposure from another. That
+             * is exactly what happened in the first telemetry run - one row said
+             * rms 0.1153 with gain 1.0239, where the recorded rms implies 1.135.
+             * The row was not wrong about the audio; it was reporting two
+             * different moments as if they were one.
+             *
+             * Loading each value once and deriving the gain from that same rms
+             * makes the row internally consistent by construction, so the
+             * correlation test can no longer be polluted by read skew.
+             */
+            const float snapRms  = bandRms.load(std::memory_order_relaxed);
+            const float snapKick = bandKick.load(std::memory_order_relaxed);
+            const float snapBass = bandBass.load(std::memory_order_relaxed);
+            const float snapHigh = bandHigh.load(std::memory_order_relaxed);
+            const AudioDrive d = audioDrive(snapRms, snapKick);
+
             std::snprintf(buf, sizeof(buf),
                           "Mandelbulber C++ (CPU %dt) | exp%d %s | %dx%d | %.1f fps | spp %d | %.0f ms "
                           "| audio %s rms %.3f kick %.2f gain %.3f "
@@ -1208,9 +1226,7 @@ int main(int argc, char **argv) {
                           threads, sc.exp, paused ? "HQ-PAUSED" : "LIVE", tgt.w, tgt.h, fps, accumSpp,
                           emaMs,
                           audioMuted.load() ? "MUTED" : "on",
-                          bandRms.load(std::memory_order_relaxed),
-                          bandKick.load(std::memory_order_relaxed),
-                          d.exposure,
+                          snapRms, snapKick, d.exposure,
                           paused ? "on" : "off");
             XStoreName(dpy, win, buf);
 
@@ -1222,12 +1238,7 @@ int main(int argc, char **argv) {
             if (!audioLogPath.empty()) {
                 if (FILE *af = std::fopen(audioLogPath.c_str(), "a")) {
                     std::fprintf(af, "%.3f %.4f %.4f %.4f %.4f %.4f\n",
-                                 now,
-                                 bandRms.load(std::memory_order_relaxed),
-                                 bandKick.load(std::memory_order_relaxed),
-                                 d.exposure,
-                                 bandBass.load(std::memory_order_relaxed),
-                                 bandHigh.load(std::memory_order_relaxed));
+                                 now, snapRms, snapKick, d.exposure, snapBass, snapHigh);
                     std::fclose(af);
                 }
             }

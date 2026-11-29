@@ -555,7 +555,7 @@ struct AudioDrive {
     double flash = 0.0;
 };
 
-inline AudioDrive audioDrive(float rms, float kick) {
+inline AudioDrive audioDrive(float rms, float kick, float bass, float high) {
     AudioDrive d;
     /* THE RANGE IS MEASURED, NOT ASSUMED
      * ----------------------------------
@@ -570,12 +570,30 @@ inline AudioDrive audioDrive(float rms, float kick) {
      *
      * Normalising to the measured span instead: floor 0.030, ceiling 0.125.
      * Anything quieter than typical silence maps to no change, the loudest
-     * measured passage maps to full gain. */
+     * measured passage maps to full gain.
+     *
+     * The bass and high weights use the same measured spans (bass 0.32..0.63,
+     * high 0.008..0.048 from the long probe run). They are deliberately small:
+     * the low end adds a slow swell to the brightness, the rattles add a
+     * sparkle to the highlights. Large swings would turn the picture into a
+     * lightshow instead of a picture of a fractal.
+     *
+     * Why wire them at all: they were read every frame into bandBass/bandHigh
+     * and then never used - dead state that looked like a feature. Either they
+     * move something or they should not be read. */
     constexpr float kRmsFloor = 0.030f;
     constexpr float kRmsCeil  = 0.125f;
-    const float t = std::clamp((rms - kRmsFloor) / (kRmsCeil - kRmsFloor), 0.0f, 1.0f);
-    d.exposure = 1.0 + 0.15 * static_cast<double>(t);
-    d.flash = 0.10 * std::clamp(kick, 0.0f, 1.0f);
+    constexpr float kBassFloor = 0.32f, kBassCeil = 0.63f;
+    constexpr float kHighFloor = 0.008f, kHighCeil = 0.048f;
+
+    const float tRms  = std::clamp((rms  - kRmsFloor)  / (kRmsCeil  - kRmsFloor),  0.0f, 1.0f);
+    const float tBass = std::clamp((bass - kBassFloor) / (kBassCeil - kBassFloor), 0.0f, 1.0f);
+    const float tHigh = std::clamp((high - kHighFloor) / (kHighCeil - kHighFloor), 0.0f, 1.0f);
+
+    d.exposure = 1.0 + 0.15 * static_cast<double>(tRms)
+                     + 0.05 * static_cast<double>(tBass);
+    d.flash = 0.10 * std::clamp(kick, 0.0f, 1.0f)
+            + 0.05 * static_cast<double>(tHigh);
     return d;
 }
 
@@ -777,14 +795,14 @@ int main(int argc, char **argv) {
         else if (a == "--mute") startMuted = true;
         else if (a == "--audio-log" && i + 1 < argc) audioLogPath = argv[++i];
         else if (a == "--help") {
-            std::printf("usage: mb_soft [--exp 1..3] [--width N] [--height N] [--spp N]\\n"
-                        "               [--threads N] [--render-still out.ppm] [--bench N]\\n"
-                        "               [--paused] [--orbit SPEED]\\n"
-                        "               [--audio|--no-audio] [--mute]\\n"
-                        "\\n"
-                        "  --audio      run the Aztec synth (default when a display is used)\\n"
-                        "  --no-audio   render silently\\n"
-                        "  --mute       synth clock runs, output silenced ([m] toggles)\\n");
+            std::printf("usage: mb_soft [--exp 1..3] [--width N] [--height N] [--spp N]\n"
+                        "               [--threads N] [--render-still out.ppm] [--bench N]\n"
+                        "               [--paused] [--orbit SPEED]\n"
+                        "               [--audio|--no-audio] [--mute]\n"
+                        "\n"
+                        "  --audio      run the Aztec synth (default when a display is used)\n"
+                        "  --no-audio   render silently\n"
+                        "  --mute       synth clock runs, output silenced ([m] toggles)\n");
             return 0;
         }
     }
@@ -829,7 +847,7 @@ int main(int argc, char **argv) {
             renderPass(sc, cam, tgt, 0, winW, winH, liveQ, threads);
         }
         double dt = nowSec() - t0;
-        std::printf("BENCH exp=%d res=%dx%d frames=%d total=%.2fs fps=%.2f threads=%d\\n",
+        std::printf("BENCH exp=%d res=%dx%d frames=%d total=%.2fs fps=%.2f threads=%d\n",
                     sc.exp, winW, winH, benchFrames, dt, benchFrames / dt, threads);
         return 0;
     }
@@ -837,7 +855,7 @@ int main(int argc, char **argv) {
     // ---- X11 + MIT-SHM presentation
     Display *dpy = XOpenDisplay(nullptr);
     if (!dpy) {
-        std::fprintf(stderr, "Cannot open X display.\\n");
+        std::fprintf(stderr, "Cannot open X display.\n");
         return 1;
     }
     int screen = DefaultScreen(dpy);
@@ -846,7 +864,7 @@ int main(int argc, char **argv) {
     int depth = DefaultDepth(dpy, screen);
 
     if (!XShmQueryExtension(dpy)) {
-        std::fprintf(stderr, "MIT-SHM not available on this server.\\n");
+        std::fprintf(stderr, "MIT-SHM not available on this server.\n");
         XCloseDisplay(dpy);
         return 2;
     }
@@ -905,7 +923,7 @@ int main(int argc, char **argv) {
     };
 
     if (!allocShm(winW, winH)) {
-        std::fprintf(stderr, "XShm allocation failed.\\n");
+        std::fprintf(stderr, "XShm allocation failed.\n");
         XCloseDisplay(dpy);
         return 3;
     }
@@ -929,6 +947,25 @@ int main(int argc, char **argv) {
     std::atomic<uint32_t> audioGen{0};
     std::atomic<float> bandBass{0.0f}, bandKick{0.0f}, bandHigh{0.0f};
     std::atomic<float> bandRms{0.0f};
+    /* Peak hold for the kick, drained by the telemetry row.
+     *
+     * WHY A PEAK HOLD AND NOT JUST bandKick
+     * -------------------------------------
+     * bandKick is the instantaneous value, updated every 10.7 ms block. The
+     * telemetry row is written every ~700 ms. Sampling an instant that decays
+     * by 0.82 per block means a row sees 0.82^65 of a hit - the drum is
+     * invisible by then, and the recorded maximum says more about the sampling
+     * phase than about the synth.
+     *
+     * That is what made my first version of the check useless: it required the
+     * sampled kick to reach 0.95, which no sampling rate below the block rate
+     * can ever produce, so it reported a failure that was not one. A test whose
+     * two cases cannot be distinguished is not a test.
+     *
+     * The audio thread therefore keeps the maximum since the last drain, and
+     * the row takes it away with exchange(0). Now the number in the log is the
+     * true peak over the interval, comparable to the block-rate probe. */
+    std::atomic<float> kickPeak{0.0f};
     std::thread audioThread;
 
     // Presents the render target into the SHM image.
@@ -942,9 +979,14 @@ int main(int argc, char **argv) {
         if (!img || tgt.w <= 0 || tgt.h <= 0 || imgW <= 0 || imgH <= 0) return;
 
         /* The bands are read once per frame, not per pixel: an atomic load per
-         * pixel would cost more than the tonemap it feeds. */
-        const AudioDrive drive = audioDrive(bandRms.load(std::memory_order_relaxed),
-                                            bandKick.load(std::memory_order_relaxed));
+         * pixel would cost more than the tonemap it feeds. All four are loaded
+         * before the drive is computed, so exposure and flash come from one
+         * instant - the same one-snapshot rule the telemetry row follows. */
+        const float pRms  = bandRms.load(std::memory_order_relaxed);
+        const float pKick = bandKick.load(std::memory_order_relaxed);
+        const float pBass = bandBass.load(std::memory_order_relaxed);
+        const float pHigh = bandHigh.load(std::memory_order_relaxed);
+        const AudioDrive drive = audioDrive(pRms, pKick, pBass, pHigh);
 
         const float sx = static_cast<float>(tgt.w) / static_cast<float>(imgW);
         const float sy = static_cast<float>(tgt.h) / static_cast<float>(imgH);
@@ -1049,17 +1091,44 @@ int main(int argc, char **argv) {
                 if (g != seen) { synth.resetAnalysis(); seen = g; }
 
                 bool muted = audioMuted.load(std::memory_order_relaxed);
-                synth.renderBlock(blk.data(), kBlock, muted);
 
-                for (int k = 0; k < kBlock; ++k)
-                    synth.pushAnalysisFrame(blk[k * 2], blk[k * 2 + 1]);
-                synth.updateFFT();
+                /* renderBlock() already fills the analysis ring and runs the
+                 * FFT - once. This used to push the same 512 samples into the
+                 * ring a second time and call updateFFT() again, so every block
+                 * produced two FFTs over an identical window and kick was
+                 * computed on the SECOND one, where the bass delta is zero by
+                 * construction.
+                 *
+                 * Measured with kick_probe over 30 s, identical synth:
+                 *
+                 *                       kickMax  kickMean   bassMax
+                 *   renderBlock only     1.0000    0.1891    0.6124
+                 *   renderBlock + push   0.8200    0.1143    0.6621
+                 *
+                 * 0.8200 is exactly the decay factor 0.82 applied to a full
+                 * hit: the drum could never survive more than one block, and
+                 * the mean lost 40% of its dynamic range. The telemetry from
+                 * the live renderer showed the same signature - kick max
+                 * 0.2181 where the synth's own probe reported 0.82.
+                 *
+                 * The muted case is safe either way: renderBlock still fills
+                 * the ring from the signal and only zeros the OUTPUT, so the
+                 * visuals keep their beat with the room silent. */
+                synth.renderBlock(blk.data(), kBlock, muted);
 
                 mb::AudioBands b = synth.getBands();
                 bandBass.store(b.bass, std::memory_order_relaxed);
                 bandKick.store(b.kick, std::memory_order_relaxed);
                 bandHigh.store(b.high, std::memory_order_relaxed);
                 bandRms.store(b.rms, std::memory_order_relaxed);
+                /* Peak hold, not a plain store: the row is written far slower
+                 * than the block rate, so the instant would almost always miss
+                 * the hit. See the declaration above. */
+                float prevPeak = kickPeak.load(std::memory_order_relaxed);
+                while (b.kick > prevPeak &&
+                       !kickPeak.compare_exchange_weak(prevPeak, b.kick,
+                                                       std::memory_order_relaxed)) {
+                }
 
                 if (pa) {
                     int wErr = 0;
@@ -1162,13 +1231,32 @@ int main(int argc, char **argv) {
             accumSpp = 1;
             double ms = (nowSec() - frameStart) * 1000.0;
             emaMs = emaMs * 0.85 + ms * 0.15;
-            // Adaptive scaler. The floor is deliberately not tiny: a 90x56
-            // render upscaled to 900x560 is unreadable. 0.26 keeps the image
-            // recognisable (~230x150 at 900x560) at a few frames per second on
-            // this 2-core T7500. Measured on e5010: ~125k pixels/s with both
-            // cores, so this lands around 4-6 fps.
-            if (emaMs > 260.0) dynScale = std::max(0.26, dynScale * 0.90);
-            else if (emaMs < 150.0) dynScale = std::min(1.0, dynScale * 1.05);
+            /* Adaptive scaler. The floor is deliberately not tiny: a 90x56
+             * render upscaled to 900x560 is unreadable. 0.26 keeps the image
+             * recognisable (~230x150 at 900x560) at a few frames per second on
+             * this 2-core T7500. Measured on e5010: ~125k pixels/s with both
+             * cores.
+             *
+             * THE CYCLE THIS BREAKS
+             * ---------------------
+             * The thresholds used to be one-sided around a target the machine
+             * cannot reach: >260 ms shrink, <150 ms grow. At 900x560 the
+             * renderer needs ~2000 ms per frame, so EVERY frame was above 260
+             * and the scale walked down to the floor and stayed there - it
+             * never produced a frame under 150 ms, so the grow branch was dead
+             * code in practice, not a tuning parameter.
+             *
+             * What is actually wanted is "hold a frame budget, but not at the
+             * cost of resolution forever". So the grow branch now fires on a
+             * band around a reachable budget instead of a number the hardware
+             * cannot hit, and the shrink step is gentler than the grow step so
+             * a single slow frame does not collapse the scale.
+             *
+             * Budget: 420 ms ~ 2.4 fps. Below that the eye still reads motion;
+             * above it the image starts to look frozen rather than alive. */
+            const double kFrameBudgetMs = 420.0;
+            if (emaMs > kFrameBudgetMs * 1.35) dynScale = std::max(0.26, dynScale * 0.94);
+            else if (emaMs < kFrameBudgetMs * 0.85) dynScale = std::min(1.0, dynScale * 1.03);
         } else {
             ensureTarget(winW & ~1, winH & ~1);
             Camera cam = makeCamera(sc.exp, orbitU);
@@ -1217,7 +1305,7 @@ int main(int argc, char **argv) {
             const float snapKick = bandKick.load(std::memory_order_relaxed);
             const float snapBass = bandBass.load(std::memory_order_relaxed);
             const float snapHigh = bandHigh.load(std::memory_order_relaxed);
-            const AudioDrive d = audioDrive(snapRms, snapKick);
+            const AudioDrive d = audioDrive(snapRms, snapKick, snapBass, snapHigh);
 
             std::snprintf(buf, sizeof(buf),
                           "Mandelbulber C++ (CPU %dt) | exp%d %s | %dx%d | %.1f fps | spp %d | %.0f ms "
@@ -1234,11 +1322,28 @@ int main(int argc, char **argv) {
              * reliable evidence than reading them out of the window title,
              * which needs tools that are not installed on this machine, and it
              * survives a screenshot being impossible. Off by default so normal
-             * runs do not touch the disk. */
+             * runs do not touch the disk.
+             *
+             * Columns after the six audio values are the picture side of the
+             * same instant: internal render size, adaptive scale, frame rate
+             * and frame time. Without them the resolution trade-off the
+             * adaptive scaler makes is invisible from outside - and a value
+             * that cannot be observed cannot be tuned.
+             *
+             * The first six columns are unchanged, so the existing analysis
+             * scripts (which accept any line with at least six fields) keep
+             * working on logs from both versions. */
             if (!audioLogPath.empty()) {
                 if (FILE *af = std::fopen(audioLogPath.c_str(), "a")) {
-                    std::fprintf(af, "%.3f %.4f %.4f %.4f %.4f %.4f\n",
-                                 now, snapRms, snapKick, d.exposure, snapBass, snapHigh);
+                    /* Column 11 is the kick peak over the interval since the
+                     * last row, drained here. Without it the log can only show
+                     * a 1.4 Hz sample of a 93 Hz signal, which is why the first
+                     * version of the check demanded 0.95 from a number that
+                     * could never reach it. */
+                    const float kPeak = kickPeak.exchange(0.0f, std::memory_order_relaxed);
+                    std::fprintf(af, "%.3f %.4f %.4f %.4f %.4f %.4f %d %d %.3f %.2f %.1f %.4f\n",
+                                 now, snapRms, snapKick, d.exposure, snapBass, snapHigh,
+                                 tgt.w, tgt.h, dynScale, fps, emaMs, kPeak);
                     std::fclose(af);
                 }
             }

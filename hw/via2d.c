@@ -51,6 +51,10 @@ struct via2d_ctx {
     int memfd;
     void *mmio;
     unsigned long ops;
+    /* Writes refused because the address landed in the 3D window. Non-zero here
+     * means a caller tried to reach past the 2D register file; see the comment
+     * on via2d_write32 for why that is not survivable on this hardware. */
+    unsigned long refused_3d;
 };
 
 /* ---------------------------------------------------------------- helpers */
@@ -156,6 +160,30 @@ via2d_ctx *via2d_open(int *err) {
         return NULL;
     }
 
+    /* --- the BUSY gate ------------------------------------------------------
+     *
+     * STATUS at 0x400 carries both engines: bit 0 is 3D, bit 1 is 2D. This
+     * function drives only the 2D block, so bit 1 is its own business - but
+     * bit 0 is not, and that is the whole point.
+     *
+     * Measured: with the 3D engine left busy (0x0f000021), starting X and then
+     * running a pure 2D test killed the machine. The 3D block holds the command
+     * regulator that the 2D block also needs, so "I am only doing 2D" is not a
+     * safety argument on this chip.
+     *
+     * Refusing here means a 2D tool cannot be run against a wedged engine at
+     * all, whatever its author believed. Reading the status word is safe;
+     * writing anything is what hangs.
+     */
+    {
+        uint32_t st = rd(c, R_STATUS);
+        if (st & 1u) {
+            if (err) *err = VIA2D_ERR_3D_BUSY;
+            via2d_close(c);
+            return NULL;
+        }
+    }
+
     /* Clear the destination byte mask. This is the single register that made
      * every earlier attempt fail silently: the interface acknowledged commands
      * while the engine suppressed all destination writes. */
@@ -184,9 +212,35 @@ uint32_t via2d_read32(via2d_ctx *c, uint32_t reg) {
     return rd(c, reg);
 }
 
+/* Writing into the 3D window from the 2D path has hung this machine five times.
+ *
+ * The first two were 0x41c/0x420 in the 3D init sequence. The fifth was a
+ * palette loop that walked from 0x3E8 upwards in 4-byte steps for 256 entries,
+ * which crosses 0x400 after eight of them and then sweeps straight through the
+ * 3D register file, three times over (from 0x3E8, 0x400 and 0x800).
+ *
+ * Both were the same mistake in different clothes: a loop whose upper bound was
+ * reasoned about from a base address plus a count, with no guard on the address
+ * actually reached. So the guard goes here, at the only place a 2D register can
+ * be written, and it refuses by construction rather than by convention.
+ *
+ * The 2D register file ends before 0x400. Everything at or above it belongs to
+ * the 3D block or the burst/DMA area, and this API has no business there.
+ */
+#define VIA2D_2D_WINDOW_END 0x400u
+
 void via2d_write32(via2d_ctx *c, uint32_t reg, uint32_t value) {
-    if (!c || reg > 0xFFC) return;
+    if (!c) return;
+    if (reg >= VIA2D_2D_WINDOW_END) {
+        /* Counted, not silent: a caller that trips this is a bug worth seeing. */
+        ++c->refused_3d;
+        return;
+    }
     wr(c, reg, value);
+}
+
+unsigned long via2d_refused_3d(const via2d_ctx *c) {
+    return c ? c->refused_3d : 0;
 }
 
 /* ----------------------------------------------------------------- engine */

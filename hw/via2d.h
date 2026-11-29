@@ -58,6 +58,9 @@
 #define VIA2D_ERR_MMIO (-3)
 #define VIA2D_ERR_TIMEOUT (-4)
 #define VIA2D_ERR_ARG (-5)
+/* Refused before any write, because the 3D engine reported BUSY. The 2D block
+ * shares the command regulator with it, so a wedged 3D engine makes 2D unsafe. */
+#define VIA2D_ERR_3D_BUSY (-7)
 
 typedef struct via2d_ctx via2d_ctx;
 
@@ -68,6 +71,12 @@ void via2d_close(via2d_ctx *ctx);
 
 /* Number of operations executed successfully since open. */
 unsigned long via2d_ops(const via2d_ctx *ctx);
+
+/* Number of writes refused because the address landed at or above 0x400, i.e.
+ * inside the 3D window or the burst area. Non-zero means a caller tried to
+ * reach past the 2D register file - the mistake that hung this machine on
+ * 2026-11-29 from a palette loop. The write never reached the hardware. */
+unsigned long via2d_refused_3d(const via2d_ctx *ctx);
 
 /* Fills a rectangle of a VRAM buffer with a 32bpp colour.
  * vram_offset is the byte offset inside VRAM (from VIA_GEM_ALLOC).
@@ -88,8 +97,18 @@ int via2d_copy(via2d_ctx *ctx,
 int via2d_sync(via2d_ctx *ctx);
 
 /* Raw access, for experiments that need registers this API does not expose.
- * via2d_read32 returns 0 for out-of-range offsets. */
+ * Reads return 0 for out-of-range offsets.
+ *
+ * WRITES ARE REFUSED AT AND ABOVE 0x400. That boundary is the end of the 2D
+ * register file; past it sits the 3D block and the burst area, and touching
+ * those from here has hung this machine five times - twice in the 3D init
+ * sequence, and once when a palette loop walked upward from 0x3E8 for 256
+ * entries and swept through 0x400..0x7E4 without anyone noticing.
+ *
+ * A refused write is counted, never silent: via2d_refused_3d returns the count,
+ * and a non-zero value means the caller has a bug. */
 uint32_t via2d_read32(via2d_ctx *ctx, uint32_t reg);
 void via2d_write32(via2d_ctx *ctx, uint32_t reg, uint32_t value);
+unsigned long via2d_refused_3d(const via2d_ctx *ctx);
 
 #endif /* VIA2D_H */

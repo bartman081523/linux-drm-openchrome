@@ -60,6 +60,8 @@
 #define VIA3D_ERR_MMIO (-3)
 #define VIA3D_ERR_TIMEOUT (-4)
 #define VIA3D_ERR_ARG (-5)
+/* Refused before any engine write, because the engine reported BUSY. */
+#define VIA3D_ERR_BUSY (-7)
 #define VIA3D_ERR_REJECTED (-6)
 
 typedef struct via3d_ctx via3d_ctx;

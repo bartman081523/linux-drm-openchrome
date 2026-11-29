@@ -275,6 +275,29 @@ via3d_ctx *via3d_open(int *err) {
         via3d_close(c);
         return NULL;
     }
+
+    /* --- the BUSY gate ------------------------------------------------------
+     *
+     * An engine that reports BUSY is not "a bit behind". It is holding the
+     * command regulator, and every later access to the device - including a
+     * plain 2D fill or a GEM allocation - can hang on it. Measured on this
+     * machine: after a draw left 0x0f000021 (3D + vertex processor BUSY),
+     * starting X and then running the 2D test killed the box.
+     *
+     * That lesson was written down after the fourth hang and then broken after
+     * the fifth, because the breaking code was "only 2D" and the rule lived in
+     * a document rather than in the code path. So it lives here now: nothing
+     * this library opens will touch a device whose 3D engine is busy.
+     *
+     * Reading the status word is safe. Writing to the engine is not.
+     */
+    uint32_t st = rd(c, W3D + R3D_STATUS);
+    if (st & 1u) {
+        if (err) *err = VIA3D_ERR_BUSY;
+        via3d_close(c);
+        return NULL;
+    }
+
     return c;
 }
 
